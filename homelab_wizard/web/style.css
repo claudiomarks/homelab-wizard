@@ -54,7 +54,7 @@ h1:focus { outline: none; }
 .actions { display: flex; gap: .75rem; flex-wrap: wrap; align-items: center; padding-top: .5rem; }
 .center { max-width: 26rem; margin: 12vh auto 0; padding: 0 1.25rem 3rem; display: grid; gap: 1.5rem; }
 
-main > div:empty, .stack:empty { display: none; }
+main > div:empty, .stack:empty, .stack > div:empty { display: none; }
 
 /* controles */
 .btn { font: inherit; font-weight: 600; min-height: 2.75rem; padding: .5rem 1.25rem; border-radius: 4px; border: 2px solid var(--cable); background: var(--cable); color: #fff; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; }
@@ -145,6 +145,8 @@ dl.summary dd { font-weight: 500; overflow-wrap: anywhere; }
 .apps .led { background: #6d818f; } .apps .led.on { background: var(--ok); } .apps .led.fail { background: var(--bad); } .apps .led.busy { background: #d99a00; }
 .apps .do { display: flex; gap: .5rem; }
 .apps a { font-weight: 600; }
+.how { display: grid; gap: .5rem; padding-left: 1.5rem; }
+.how code { font-size: 1.0625rem; font-weight: 600; white-space: nowrap; user-select: all; }
 .pick { max-height: 28rem; overflow: auto; }
 
 dialog { border: 0; border-radius: 6px; padding: 1.5rem; width: min(40rem, calc(100vw - 2rem)); max-height: 85vh; color: inherit; background: var(--sheet); }

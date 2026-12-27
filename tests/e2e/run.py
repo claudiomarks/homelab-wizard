@@ -78,8 +78,39 @@ def pull(ref):
     raise SystemExit(f"não consegui baixar {ref}")
 
 
+class Ntfy:
+    """Servidor ntfy local, no lugar do ntfy.sh."""
+    NAME, PORT = "hwtest-ntfy", 28099
+    URL = f"http://127.0.0.1:{PORT}"
+    SETUP = f"alerts.SERVER = '{URL}'"
+
+    def __enter__(self):
+        pull("binwiederhier/ntfy:latest")
+        self.__exit__()
+        subprocess.run(["docker", "run", "-d", "--rm", "--name", self.NAME, "-p", f"127.0.0.1:{self.PORT}:80",
+                        "binwiederhier/ntfy:latest", "serve", "--visitor-request-limit-burst", "9999"],  # os testes consultam muito
+                       check=True, stdout=subprocess.DEVNULL)
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(self.URL + "/v1/health", timeout=1).close()
+                return self
+            except OSError:
+                time.sleep(0.1)
+        raise SystemExit("o servidor ntfy de teste não subiu")
+
+    def __exit__(self, *exc):
+        subprocess.run(["docker", "rm", "-f", self.NAME], capture_output=True)
+
+    def received(self, topic):
+        """Os avisos que um celular inscrito no tópico teria recebido."""
+        with urllib.request.urlopen(f"{self.URL}/{topic}/json?poll=1", timeout=5) as r:
+            return [m for m in map(json.loads, r.read().splitlines()) if m["event"] == "message"]
+
+
 class Sandbox:
     """Assistente de teste com projeto Docker, portas e pastas próprios."""
+
+    setup = ""  # código que roda antes do assistente, para trocar uma constante em `alerts`
 
     def __init__(self, project, base_port):
         self.project, self.port = project, base_port
@@ -144,8 +175,9 @@ class Sandbox:
         with socket.socket() as probe:
             if probe.connect_ex(("127.0.0.1", self.port)) == 0:
                 raise SystemExit(f"a porta {self.port} já está em uso; o teste falaria com outro programa")
+        start = ["-c", f"from homelab_wizard import __main__, alerts; {self.setup}; __main__.main()"] if self.setup else ["-m", "homelab_wizard"]
         self.server = subprocess.Popen(
-            [sys.executable, "-m", "homelab_wizard", "serve", "--state-dir", f"{self.work}/state", "--stack-dir", f"{self.work}/stack", "--project", self.project, "--port",
+            [sys.executable, *start, "serve", "--state-dir", f"{self.work}/state", "--stack-dir", f"{self.work}/stack", "--project", self.project, "--port",
              str(self.port), "--host", "127.0.0.1", "--uid", str(os.getuid()), "--gid", str(os.getgid())],
             cwd=ROOT, env=env, start_new_session=True, stdout=subprocess.DEVNULL,
             stderr=open(f"{self.work}/server.log", "a"))

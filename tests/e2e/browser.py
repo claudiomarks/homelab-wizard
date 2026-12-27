@@ -5,6 +5,7 @@ Uso: browser.py <pasta das capturas> [--vpn arquivo.conf] [--gpu] [--axe axe.min
 O navegador roda em um container; as imagens das telas ficam na pasta indicada.
 """
 import argparse
+import json
 import os
 import re
 import shutil
@@ -21,7 +22,7 @@ PASSWORD = "uma senha 'dificil' $9"
 
 
 def host():
-    from run import Sandbox, pull
+    from run import Ntfy, Sandbox, pull
     p = argparse.ArgumentParser()
     p.add_argument("out")
     p.add_argument("--vpn")
@@ -34,21 +35,23 @@ def host():
                    input=f"FROM mcr.microsoft.com/playwright/python:v{PLAYWRIGHT}-noble\n"
                          f"RUN pip install -q --break-system-packages playwright=={PLAYWRIGHT}\n")
     box = Sandbox("hwui", PORT)
-    try:
-        pull(OLD_SONARR)
-        code = box.start()
-        subprocess.run(["docker", "tag", OLD_SONARR, OLD_SONARR.split(":")[0] + ":latest"], check=True)
-        env = {"CODE": code, "WORK": box.work, "GPU": "1" if a.gpu else ""}
-        if a.vpn:
-            shutil.copy(a.vpn, f"{box.work}/wg.conf")
-        if a.axe:
-            shutil.copy(a.axe, f"{box.work}/axe.min.js")
-        return subprocess.run(["docker", "run", "--rm", "--network", "host", "--ipc", "host", "--user",
-                               f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp", *sum((["-e", f"{k}={v}"] for k, v in env.items()), []),
-                               "-v", f"{HERE}:/e2e:ro", "-v", f"{out}:/out", "-v", f"{box.work}:/work:ro",
-                               IMAGE, "python3", "/e2e/browser.py"], timeout=400).returncode
-    finally:
-        box.clean()
+    box.setup = Ntfy.SETUP
+    with Ntfy():
+        try:
+            pull(OLD_SONARR)
+            code = box.start()
+            subprocess.run(["docker", "tag", OLD_SONARR, OLD_SONARR.split(":")[0] + ":latest"], check=True)
+            env = {"CODE": code, "WORK": box.work, "PHONE": Ntfy.URL, "GPU": "1" if a.gpu else ""}
+            if a.vpn:
+                shutil.copy(a.vpn, f"{box.work}/wg.conf")
+            if a.axe:
+                shutil.copy(a.axe, f"{box.work}/axe.min.js")
+            return subprocess.run(["docker", "run", "--rm", "--network", "host", "--ipc", "host", "--user",
+                                   f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp", *sum((["-e", f"{k}={v}"] for k, v in env.items()), []),
+                                   "-v", f"{HERE}:/e2e:ro", "-v", f"{out}:/out", "-v", f"{box.work}:/work:ro",
+                                   IMAGE, "python3", "/e2e/browser.py"], timeout=400).returncode
+        finally:
+            box.clean()
 
 
 class Page:
@@ -222,6 +225,7 @@ def flow(p):
     p.shot("08-indexers")
     p.click("Ir para o painel")
     panel(p)
+    alerts(p)
     change(p)
     update(p)
     failed(p)
@@ -238,6 +242,34 @@ def panel(p):
     g.set_viewport_size({"width": 390, "height": 800})
     p.fits("painel no celular")
     p.shot("10-painel-celular")
+
+
+def alerts(p):
+    """Ativa os avisos no celular, recebe um de teste e desativa. As quedas de verdade ficam em alerts.py."""
+    g = p.g
+    section = g.locator("section", has=g.get_by_role("heading", name="Avisos no celular"))
+    p.check("avisos desligados de início", "pode avisar você" in section.inner_text(), section.inner_text())
+    p.click("Ativar avisos")
+    section.locator("code").wait_for()
+    topic = section.locator("code").inner_text()
+    p.check("mostra o tópico e como usar", re.fullmatch(r"homelab-\w{5}-\w{5}", topic)
+            and section.get_by_role("link", name="Android").is_visible(), topic)
+    p.check("o leitor de tela vai para a seção", g.evaluate("document.activeElement.innerText") == "Avisos no celular")
+    p.click("Enviar aviso de teste")
+    section.get_by_text("Enviado.").wait_for()
+    received = g.request.get(f"{os.environ['PHONE']}/{topic}/json?poll=1").text().splitlines()
+    p.check("o aviso de teste chega", [json.loads(line).get("title") for line in received] == ["Aviso de teste"], received)
+    p.fits("avisos no celular")
+    p.shot("20-avisos-celular")
+    g.reload()
+    section.get_by_text("Ativados.").wait_for()
+    p.check("ao voltar, o tópico é o mesmo e as instruções ficam recolhidas",
+            section.locator("code").text_content() == topic and not section.locator("code").is_visible())
+    p.click("Desativar")
+    p.shot("21-avisos-desativar")
+    dialog(p, "Desativar")
+    section.get_by_role("button", name="Ativar avisos").wait_for()
+    p.check("desativados", section.locator("code").count() == 0)
 
 
 def change(p):

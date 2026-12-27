@@ -1,12 +1,16 @@
 """Testes sem Docker nem root: python3 -m unittest discover -s tests"""
 import base64
+import contextlib
 import copy
 import http.client
+import http.server
+import io
 import json
 import os
 import pathlib
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -16,7 +20,7 @@ from unittest import mock
 
 import yaml
 
-from homelab_wizard import backup, compose, installer, server, settings, system, vpn
+from homelab_wizard import __main__, alerts, backup, compose, installer, server, settings, state, system, vpn
 from homelab_wizard.apps import arr, audio_rules, jellyfin, seerr
 from homelab_wizard.auth import Auth, hash_secret, new_setup_code, normalize_code
 from homelab_wizard.catalog import AUDIO, QUALITIES, SERVICES, WIREGUARD_NEEDS, libraries, profile_name
@@ -761,8 +765,10 @@ class UpdateTest(Case):
         older["config"]["quality"] = "2160p"
         manifest.write_text(json.dumps(older))
         self.store.set_phase("done", applied=merge(self.store.applied, {"services": {"watchtower": True}}))
+        alerts.turn_on(self.store)
         inst.start_restore(saved["id"])
         self.assertIsNone(self.wait(inst))
+        self.assertTrue(self.store.get("alerts"))  # o celular continua recebendo os avisos
         self.assertEqual((self.db.read_text(), self.running["sonarr"]), ("antes", "velha"))
         self.assertFalse(self.store.applied["services"]["watchtower"])
         self.assertEqual((self.store.config["anime_folder"], self.store.config["series_quality"]), (False, "2160p"))
@@ -833,6 +839,203 @@ class UpdateTest(Case):
             stream.assert_not_called()
 
 
+class AlertsTest(Case):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name + "/state"
+        self.store = Store(self.dir)
+        self.store.set_phase("done", applied=config(vpn={"enabled": True}))
+        alerts.turn_on(self.store)
+        self.gluetun = [{"Service": "gluetun", "State": "running", "Health": "healthy"}]
+        self.inst = types.SimpleNamespace(running=False, containers=lambda: self.gluetun)
+        self.disk = {}
+        self.sent, self.online = [], True
+        for p in (mock.patch.object(alerts, "disks", lambda c: self.disk), mock.patch.object(alerts, "send", self.send),
+                  mock.patch.object(alerts, "online", lambda: self.online)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.watcher = alerts.Watcher(self.store, self.inst)
+
+    def send(self, topic, name, priority=4, **params):
+        if not self.online:
+            raise WizardError("alert_failed", 502, detail="sem internet")
+        self.assertEqual(topic, self.store.get("alerts")["topic"])
+        self.sent.append(" ".join([name, *params.values()]))
+
+    def after(self, checks, health=None):
+        """O que foi avisado em tantas conferências."""
+        if health:
+            self.gluetun[0]["Health"] = health
+        self.sent.clear()
+        for _ in range(checks):
+            self.watcher.check()
+        return self.sent
+
+    def test_vpn(self):
+        self.assertEqual(self.after(2, "unhealthy"), [])
+        self.assertEqual(self.after(1, "healthy"), [])  # voltou a tempo: ninguém precisa saber
+        self.assertEqual(self.after(2, "unhealthy"), [])
+        self.assertEqual(self.after(9, "starting"), ["vpn_down"])
+        self.store = Store(self.dir)  # o servidor reiniciou
+        self.watcher = alerts.Watcher(self.store, self.inst)
+        self.assertEqual(self.after(9), [])
+        self.assertEqual(self.after(3, "healthy"), ["vpn_back"])
+        self.gluetun[0]["State"] = "exited"
+        self.assertEqual(self.after(3), ["vpn_down"])
+        self.store.set_phase("done", applied=config())  # a pessoa desligou a VPN
+        self.after(1)
+        self.store.set_phase("done", applied=config(vpn={"enabled": True}))
+        self.gluetun[0]["State"] = "running"
+        self.assertEqual(self.after(3), [])  # ligar de novo não é a VPN voltar
+
+    def test_nothing_to_say(self):
+        self.gluetun[0]["Health"] = "unhealthy"
+        self.after(2)
+        self.inst.running = True  # uma atualização para os serviços de propósito
+        self.assertEqual(self.after(9), [])
+        self.inst.running = False
+        self.assertEqual(self.after(2), [])  # a contagem recomeçou
+        for containers in ([], [{"Service": "sonarr", "State": "exited", "Health": ""}]):
+            self.inst.containers = lambda: containers
+            self.assertEqual(self.after(9), [])
+        self.inst.containers = mock.Mock(side_effect=WizardError("command_failed"))
+        self.assertEqual(self.after(9), [])
+        self.inst.containers = lambda: self.gluetun
+        self.store.set_phase("done", applied=config())
+        self.assertEqual(self.after(9), [])  # sem VPN
+        self.store.set_phase("done", applied=config(vpn={"enabled": True}))
+        self.store.set("alerts", None)
+        self.assertEqual(self.after(9), [])
+
+    def test_no_internet(self):
+        for checks in range(3):  # a internet pode cair em qualquer ponto da contagem
+            self.after(checks, "unhealthy")
+            self.online = False
+            self.after(3)
+            self.online = True
+            self.assertEqual(self.after(2), [])  # a VPN volta logo depois da internet
+            self.assertEqual(self.after(2, "healthy"), [])
+        self.assertEqual(self.after(3, "unhealthy"), ["vpn_down"])
+
+    def test_no_internet_and_a_full_disk(self):
+        self.after(2, "unhealthy")
+        self.online = False
+        self.disk = {"disk_data": types.SimpleNamespace(free=10**9, total=10**12)}
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.after(3)
+        self.online = True
+        self.assertEqual(self.after(2), ["disk_data 1 GB"])  # o envio que falhou não atrapalha a contagem da VPN
+
+    def test_what_was_not_sent_is_tried_again(self):
+        self.disk = {"disk_data": types.SimpleNamespace(free=10**9, total=10**12)}
+        self.online = False
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            self.after(3)
+        self.assertEqual(log.getvalue().count("aviso não enviado"), 3)
+        self.online = True
+        self.assertEqual(self.after(3), ["disk_data 1 GB"])
+
+    def test_turning_off_during_a_check(self):
+        self.gluetun[0]["Health"] = "unhealthy"
+        with mock.patch.object(alerts, "send", lambda *a, **kw: self.store.set("alerts", None)):
+            self.after(3)
+        self.assertIsNone(self.store.get("alerts"))
+
+    def test_disk(self):
+        def free(gb, total):
+            self.disk = {"disk_data": types.SimpleNamespace(free=gb * 10**9, total=total * 10**9)}
+            return list(self.after(3))
+        self.assertEqual([free(gb, 2000) for gb in (900, 51, 49, 30, 24, 13, 11, 0.4)],
+                         [[], [], ["disk_data 49 GB"], [], ["disk_data 24 GB"], [], ["disk_data 11 GB"], ["disk_data 400 MB"]])
+        self.assertEqual([free(gb, 2000) for gb in (55, 49, 61, 49)], [[], [], [], ["disk_data 49 GB"]])
+        self.assertEqual([free(gb, 100) for gb in (45, 13, 9)], [[], [], ["disk_data 9 GB"]])
+
+    def test_turned_on_with_the_disk_already_full(self):
+        self.disk = {"disk_both": types.SimpleNamespace(free=10**9, total=10**12)}
+        self.assertEqual(self.after(2), ["disk_both 1 GB"])
+
+
+class FullDiskTest(Case):
+    def test_panel_still_starts(self):
+        """O disco cheio impede gravar, e é aí que a pessoa vai olhar o painel."""
+        with tempfile.TemporaryDirectory() as d:
+            Store(d).set_phase("done", applied=config(), config=config(puid=1000, pgid=1000, timezone="America/Sao_Paulo"))
+            argv = ["homelab_wizard", "serve", "--state-dir", d, "--uid", "1000", "--gid", "1000"]
+            with mock.patch.object(state, "write_private", side_effect=OSError(28, "No space left on device")), \
+                    mock.patch.object(sys, "argv", argv), mock.patch.object(__main__, "serve") as serve, \
+                    mock.patch.object(__main__, "Watcher"), contextlib.redirect_stderr(io.StringIO()):
+                __main__.main()
+            serve.return_value.serve_forever.assert_called_once()
+
+
+class AlertsDiskTest(Case):
+    def find(self, devices, free):
+        """`devices`: {pasta: disco}; `free`: {disco: GB livres, de 1000}."""
+        stat = lambda path: types.SimpleNamespace(st_dev=devices[path]) if path in devices else os.stat("/não/existe")  # noqa: E731
+        usage = lambda path: types.SimpleNamespace(total=10**12, free=free[devices[path]] * 10**9)  # noqa: E731
+        with mock.patch.object(alerts, "os", types.SimpleNamespace(stat=stat)), \
+                mock.patch.object(alerts, "shutil", types.SimpleNamespace(disk_usage=usage)):
+            return {d["name"]: d["free"] // 10**9 for d in alerts.low_disks(config())}
+
+    def test_which_disk(self):
+        data, appdata = "/mnt/d/data", "/opt/appdata"
+        self.assertEqual(self.find({"/": 1, appdata: 1, data: 1}, {1: 40}), {"disk_both": 40})
+        self.assertEqual(self.find({"/": 1, appdata: 1, data: 2}, {1: 40, 2: 30}), {"disk_system": 40, "disk_data": 30})
+        self.assertEqual(self.find({"/": 1, appdata: 1, data: 2}, {1: 400, 2: 30}), {"disk_data": 30})
+        self.assertEqual(self.find({"/": 1, appdata: 3, data: 2}, {1: 400, 2: 300, 3: 20}), {"disk_system": 20})
+        self.assertEqual(self.find({"/": 1, appdata: 1}, {1: 400}), {})  # disco das mídias desmontado
+
+
+class AlertsMessageTest(Case):
+    """Um servidor ntfy de mentira guarda o que recebeu."""
+
+    def setUp(self):
+        self.got, self.status = [], 200
+        test = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                test.got.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(test.status)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        self.srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+        p = mock.patch.object(alerts, "SERVER", f"http://127.0.0.1:{self.srv.server_address[1]}")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_message(self):
+        alerts.send("homelab-x", "disk_data", size="45 GB")
+        self.assertEqual({k: self.got[0][k] for k in ("topic", "title", "priority")},
+                         {"topic": "homelab-x", "title": "Disco das mídias quase cheio", "priority": 4})
+        self.assertTrue(self.got[0]["message"].startswith("Restam só 45 GB no disco das mídias."))
+
+    def test_refused_or_offline(self):
+        self.status = 429
+        with self.assertRaises(WizardError) as e:
+            alerts.send("homelab-x", "test")
+        self.assertEqual((e.exception.code, e.exception.params), ("alert_failed", {"detail": "Too Many Requests"}))
+        self.assertTrue(alerts.online())
+        with mock.patch.object(alerts, "SERVER", "http://127.0.0.1:9"):
+            self.fails("alert_failed", alerts.send, "homelab-x", "test")
+            self.assertFalse(alerts.online())
+
+    def test_texts(self):
+        names = [f"disk_{x}" for x in ("data", "system", "both")] + ["vpn_down", "vpn_back", "test"]
+        for name in names:
+            alerts.send("homelab-x", name, size="999 MB")
+        for name, body in zip(names, self.got):
+            self.assertNotIn("{", body["title"] + body["message"], name)
+            self.assertLess(len(body["message"].encode()), 100, name)  # o ntfy corta o resto no iPhone
+
+
 class HttpTest(Case):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -859,6 +1062,7 @@ class HttpTest(Case):
         return r, (json.loads(raw) if r.getheader("Content-Type", "").startswith("application/json") else raw)
 
     def test_every_private_route_needs_login(self):
+        self.assertEqual({path for (_, path), (_, private) in server.App.ROUTES.items() if not private}, {"/api/session", "/api/login"})
         for (method, path), (_, private) in server.App.ROUTES.items():
             if private:
                 r, data = self.call(method, path, {} if method != "GET" else None)
@@ -870,6 +1074,23 @@ class HttpTest(Case):
         self.assertIn("HttpOnly", cookie)
         self.assertIn("SameSite=Strict", cookie)
         self.assertEqual(self.call("GET", "/api/browse?path=/", Cookie=cookie.split(";")[0])[0].status, 200)
+
+    def test_alerts_are_turned_on_and_off(self):
+        cookie = self.call("POST", "/api/login", {"code": self.code})[0].getheader("Set-Cookie").split(";")[0]
+        call = lambda path, body: self.call("POST", path, body, Cookie=cookie)[1]  # noqa: E731
+        self.assertEqual(call("/api/panel/alerts", {"on": True})["error"], "not_installed")
+        self.store.set_phase("done", applied=config())
+        self.assertEqual(call("/api/panel/alerts/test", {})["error"], "alerts_off")
+        topics = []
+        for on in (True, True, False, True):
+            self.assertEqual(call("/api/panel/alerts", {"on": on}), {"ok": True})
+            topics.append((self.store.get("alerts") or {}).get("topic"))
+        self.assertRegex(topics[0], r"^homelab-[a-z2-9]{5}-[a-z2-9]{5}$")
+        self.assertEqual((topics[1], topics[2]), (topics[0], None))
+        self.assertNotIn(topics[3], (None, topics[0]))  # desligar e ligar troca o tópico
+        with mock.patch.object(alerts, "send") as send:
+            self.assertEqual(call("/api/panel/alerts/test", {}), {"ok": True})
+        send.assert_called_once_with(topics[3], "test")
 
     def test_lockout(self):
         for _ in range(5):
@@ -910,6 +1131,8 @@ class TextsTest(Case):
             f"quality.{kind}{s}" for kind in ("movies", "series") for s in ("", "_fit", "_few", *("_" + q for q in QUALITIES))} | {
             f"audio.{a}{s}" for a in AUDIO for s in ("", "_hint")} | {
             f"anime.{m}{s}" for m in ("shows", "folder", "server") for s in ("", "_hint")} | {
+            f"alert.disk_{disk}" for disk in ("data", "system", "both")} | {
+            f"alerts.{state}{vpn}" for state in ("on", "off") for vpn in ("", "_vpn")} | {
             f"{kind}.{k}" for kind in ("update", "restore") for k in ("title", "intro", "done", "failed")} if k not in texts], [])
 
 

@@ -2,6 +2,7 @@
 import { api, asyncButton, button, confirm, el, errorText, explain, has, note, serviceName, size, t } from "./lib.js";
 import { rack } from "./rack.js";
 
+const NTFY = { android: "https://play.google.com/store/apps/details?id=io.heckel.ntfy", iphone: "https://apps.apple.com/app/ntfy/id1625396347" };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const stepName = (id) => (has(`task.${id}`) ? t(`task.${id}`) : t("task.configure", { name: serviceName(id) }));
 
@@ -202,6 +203,7 @@ export async function panel(root, system, { onChange, onIndexers, onLogout, onJo
   const top = el("div", { class: "stack" });
   const message = el("div", {}, arrived && note("good", arrived));
   const say = (n) => message.replaceChildren(n);
+  const alerts = el("section", { class: "stack" });
   const backups = el("section", { class: "stack" });
   const title = el("h1", { tabindex: "-1" }, t("panel.title"));
   const updating = button(t("panel.update"), () => confirm(t("update.ask"), [t("update.ask_text")], t("panel.update"), async () => {
@@ -210,7 +212,7 @@ export async function panel(root, system, { onChange, onIndexers, onLogout, onJo
   }), "quiet small");
   root.replaceChildren(
     header(button(t("panel.indexers"), onIndexers, "quiet small"), button(t("panel.change"), onChange, "quiet small"), updating, button(t("panel.logout"), onLogout, "quiet small")),
-    el("div", { class: "layout" }, el("main", {}, el("div", { class: "intro" }, title, top), message, apps, backups), aside));
+    el("div", { class: "layout" }, el("main", {}, el("div", { class: "intro" }, title, top), message, apps, alerts, backups), aside));
 
   const led = (s) => (s.state !== "running" ? "fail" : s.health === "unhealthy" ? "fail" : s.health === "starting" ? "busy" : "on");
   const url = (port) => `http://${location.hostname}:${port}`;
@@ -224,7 +226,7 @@ export async function panel(root, system, { onChange, onIndexers, onLogout, onJo
         : el("p", {}, t("panel.all_good", { username: p.username })),
       p.vpn.enabled && (led(vpn) === "on" ? note("good", t("panel.vpn_on", { ip: p.vpn.ip || "?" })) : note("bad", t("panel.vpn_off"))),
       !p.vpn.enabled && note("", t("panel.no_vpn")),
-      p.storage.free < 50e9 && note("", t("panel.low_space", { size: size(p.storage.free) })),
+      ...p.low_disks.map((d) => note("", t(`alert.${d.name}`, { size: size(d.free) }))),
     ].filter(Boolean));
     if (!apps.contains(document.activeElement)) {
       apps.replaceChildren(...p.services.map((s) => el("li", {},
@@ -236,7 +238,34 @@ export async function panel(root, system, { onChange, onIndexers, onLogout, onJo
     }
     aside.replaceChildren(rack({ services: system.services, config: system.config, disk: p.storage, states: Object.fromEntries(p.services.map((s) => [s.name, led(s)])) }),
       el("p", { class: "legend" }, t("panel.files", { path: p.stack_dir })));
+    drawAlerts(p.alerts, p.vpn.enabled);
     drawBackups(p.backups);
+  }
+
+  let topic;
+  let switched = false; // a pessoa acabou de ligar ou desligar os avisos nesta página
+  function drawAlerts(current, vpn) {
+    if (current === topic) return; // não fecha as instruções que a pessoa está lendo
+    topic = current;
+    const heading = el("h2", { tabindex: "-1" }, t("alerts.title"));
+    const answer = el("div");
+    const tell = (n) => answer.replaceChildren(n);
+    const turn = async (on) => { await api("POST", "/api/panel/alerts", { on }); switched = true; await refresh(); };
+    alerts.replaceChildren(...[heading, el("p", { class: "hint" }, t(`alerts.${topic ? "on" : "off"}${vpn ? "_vpn" : ""}`)),
+      topic && el("details", { open: switched }, el("summary", {}, t("alerts.how")), el("div", { class: "stack" },
+        el("ol", { class: "how" },
+          el("li", {}, t("alerts.step_app"), " ", el("a", { href: NTFY.android, target: "_blank", rel: "noopener" }, "Android"), ", ", el("a", { href: NTFY.iphone, target: "_blank", rel: "noopener" }, "iPhone")),
+          // O iPhone não tem um link que abra o aplicativo já no tópico.
+          el("li", {}, t("alerts.step_topic"), " ", el("code", {}, topic), " ", /Android/.test(navigator.userAgent) && el("a", { href: `ntfy://ntfy.sh/${topic}` }, t("alerts.open_app"))),
+          el("li", {}, t("alerts.step_test"))),
+        el("p", { class: "hint" }, t("alerts.privacy")), el("p", { class: "hint" }, t("alerts.limit")))),
+      answer,
+      el("div", { class: "actions" }, ...(topic ? [
+        asyncButton(t("alerts.test"), t("alerts.testing"), async () => { await api("POST", "/api/panel/alerts/test"); tell(note("good", t("alerts.tested"))); }, tell, "quiet small"),
+        button(t("alerts.turn_off"), () => confirm(t("alerts.off_ask"), [t("alerts.off_text")], t("alerts.turn_off"), () => turn(false)), "quiet small"),
+      ] : [asyncButton(t("alerts.turn_on"), t("alerts.turning_on"), () => turn(true), tell, "quiet small")]))].filter(Boolean));
+    if (switched) setTimeout(() => heading.focus()); // o botão usado saiu da tela; espera a pergunta fechar
+    switched = false;
   }
 
   let drawn = "";

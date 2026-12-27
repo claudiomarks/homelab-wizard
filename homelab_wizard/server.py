@@ -11,7 +11,7 @@ import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import __version__, backup, compose, installer, settings, system
+from . import __version__, alerts, backup, compose, installer, settings, system
 from .apps import arr
 from .catalog import AUDIO, DEFAULT_PORTS, QUALITIES, SERVICES, VPN_PROVIDERS, WIREGUARD_NEEDS, enabled_services
 from .errors import WizardError
@@ -154,6 +154,7 @@ class App:
         return {"services": services, "vpn": {"enabled": c["vpn"]["enabled"],
                                               "ip": self.inst.vpn_ip() if c["vpn"]["enabled"] else None},
                 "storage": system.location(c["paths"]["data"]), "stack_dir": self.opt.stack_dir,
+                "low_disks": alerts.low_disks(c), "alerts": (self.store.get("alerts") or {}).get("topic"),
                 "username": c["username"], "running": self.inst.running,
                 "backups": [{k: b[k] for k in ("id", "created", "size", "changed")}
                             for b in backup.listing(self.inst.backups)]}
@@ -186,6 +187,18 @@ class App:
         self.inst.start_restore(req.body.get("id"))
         return {"ok": True}
 
+    def set_alerts(self, req):
+        self._applied()
+        if req.body.get("on"):
+            alerts.turn_on(self.store)
+        else:
+            self.store.set("alerts", None)
+        return {"ok": True}
+
+    def test_alert(self, req):
+        alerts.send_test(self.store)
+        return {"ok": True}
+
     ROUTES = {
         ("GET", "/api/session"): (session, False), ("POST", "/api/login"): (login, False),
         ("POST", "/api/logout"): (logout, True), ("GET", "/api/system"): (system, True),
@@ -197,7 +210,8 @@ class App:
         ("GET", "/api/indexers"): (indexers, True), ("POST", "/api/indexers"): (add_indexers, True),
         ("GET", "/api/panel"): (panel, True), ("POST", "/api/panel/restart"): (restart, True),
         ("GET", "/api/panel/logs"): (logs, True), ("POST", "/api/panel/update"): (update, True),
-        ("POST", "/api/panel/restore"): (restore, True),
+        ("POST", "/api/panel/restore"): (restore, True), ("POST", "/api/panel/alerts"): (set_alerts, True),
+        ("POST", "/api/panel/alerts/test"): (test_alert, True),
     }
 
 

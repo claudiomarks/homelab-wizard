@@ -23,6 +23,7 @@ python3 tests/e2e/browser.py /caminho/telas --vpn /caminho/wg.conf   # página i
 python3 tests/e2e/update.py                  # ao mexer em atualização, backup ou volta; --part roda só um pedaço
 python3 tests/e2e/audio.py                   # ao mexer em perfis, regras de idioma ou preferências do Jellyfin; --tag develop testa a próxima versão dos apps
 python3 tests/e2e/providers.py               # ao mexer em provedores ou credenciais de VPN
+python3 tests/e2e/alerts.py --vpn /caminho/wg.conf   # ao mexer nos avisos; sem --vpn, só a parte do disco
 ```
 
 ## Mapa
@@ -31,6 +32,7 @@ python3 tests/e2e/providers.py               # ao mexer em provedores ou credenc
 - `homelab_wizard/catalog.py`: serviços, imagens, portas, qualidades e provedores de VPN. Comece por aqui para adicionar um serviço.
 - `compose.py`: gera `compose.yaml` e `.env`. `installer.py`: etapas da instalação. `settings.py`: valida o que vem da página.
 - `backup.py`: cópia e volta dos ajustes. As etapas que param e religam os serviços ficam em `installer.py`.
+- `alerts.py`: avisos no celular. Uma thread confere a VPN e os discos a cada minuto.
 - `system.py`: discos, pastas, portas e GPU. `vpn.py`: lê o `.conf` do WireGuard.
 - `server.py`: HTTP e rotas. `auth.py`: código, senha e sessões. `state.py`: estado em `/var/lib/homelab-wizard`.
 - `apps/`: configura cada app pela API dele.
@@ -45,6 +47,8 @@ python3 tests/e2e/providers.py               # ao mexer em provedores ou credenc
 - **Atualizar só com backup:** o único caminho que troca a versão de um serviço é `update_pull` → `backup` → `start`. Nenhuma outra etapa pode baixar uma imagem que já existe.
 - **Parar os serviços:** antes, grave o `job` no estado; se o servidor cair, `_recover()` termina ou desfaz ao ligar.
 - **Segredos:** ficam em `secrets.json` e `.env` (0600), nunca no `compose.yaml`, nos registros ou na resposta da API. Valor sensível novo entra em `Installer._sensitive()`.
+- **Avisos no celular:** passam por um serviço de terceiros, e quem souber o tópico os lê. Nunca inclua títulos, endereços, IPs ou nomes.
+- **Disco cheio:** o painel precisa ligar e aceitar o login sem conseguir gravar nada, porque é ali que a pessoa vai olhar. Um teste confere.
 - **Senha em texto:** existe só durante a instalação e é apagada no fim.
 - **Rotas:** toda rota nova exige sessão, salvo motivo forte; um teste confere isso.
 - **Página:** use `el()`, que insere texto como texto. Nunca `innerHTML`. A CSP proíbe script e estilo inline.
@@ -79,9 +83,16 @@ python3 tests/e2e/providers.py               # ao mexer em provedores ou credenc
 - Enquanto liga ou converte o banco de dados, o Jellyfin responde por um servidor provisório: `/System/Info/Public` vem com os nomes em minúscula e diz sempre que falta a configuração inicial, e o `/health` devolve 200. Use `jellyfin.wait_ready()`.
 - O Jellyfin pode levar 40 s ou mais para desligar, porque otimiza o banco de dados. Não diminua o limite do `stop`.
 - Ao voltar, a pasta do serviço é trocada inteira: um `-wal` da versão nova ao lado do banco antigo o corromperia.
+- Os avisos estão ligados quando existe um tópico em `alerts`, no estado. Isso fica fora de `config` para que voltar a um backup não os mude.
+- O gluetun leva de 2 a 3 minutos para se declarar `unhealthy` depois que o túnel cai. A espera de `alerts.py` soma-se a isso.
+- Só conta como queda da VPN o tempo em que o ntfy.sh responde: quando a internet da casa cai, a VPN cai e volta com ela.
+- O ntfy corta o texto em 100 bytes no iPhone, e acento conta como dois. Um teste confere.
+- O painel e os avisos usam o mesmo limite de disco (`low_disks()`) e os mesmos textos (`alert.disk_*`).
+- Os downloads prontos continuam no Deluge. Por causa do hardlink, apagar um título só no Radarr ou no Sonarr não libera espaço; por isso o aviso cita também o Deluge.
 - O Watchtower usa escopo próprio para nunca atualizar containers de outras stacks.
+- O WireGuard roda no kernel: parar ou pausar o container de `fake-vpn.sh` não derruba o túnel. Use `ip link set wg0 down` dentro dele.
 - Dois gluetun com a mesma chave WireGuard derrubam um ao outro. Não rode duas stacks de teste com o mesmo `wg.conf`.
 
 ## Sem cobertura de teste
 
-Instalação do driver NVIDIA com reinício, montagem de disco físico, aceleração Intel e AMD, conexão com provedores de VPN reais, Watchtower em uso e ARM. Diga isso ao mudar essas partes.
+Instalação do driver NVIDIA com reinício, montagem de disco físico, aceleração Intel e AMD, conexão com provedores de VPN reais, Watchtower em uso, chegada de um aviso a um celular de verdade e ARM. Diga isso ao mudar essas partes.

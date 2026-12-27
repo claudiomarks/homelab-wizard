@@ -78,6 +78,18 @@ Antes de cada atualização, a ferramenta guarda em `/var/lib/homelab-wizard/bac
 
 Os backups ficam no mesmo servidor: protegem de uma atualização ruim, não de um disco com defeito. Eles contêm senhas e chaves, e só o root consegue lê-los.
 
+## Avisos no celular
+
+O botão "Ativar avisos", no painel, faz o servidor avisar você de dois problemas:
+
+- **A VPN caiu:** o aviso sai uns 5 minutos depois, porque o Gluetun costuma reconectar sozinho antes disso. Quando ela volta, vem outro.
+- **Um disco está quase cheio:** restam menos de 50 GB, ou menos de 10% em discos com menos de 500 GB. Vale para o disco das mídias e para o do sistema. O aviso só se repete se o espaço livre cair à metade ou se o disco voltar a encher depois de uma limpeza.
+
+Eles chegam pelo [ntfy](https://ntfy.sh), um aplicativo gratuito e de código aberto para Android e iPhone, sem cadastro. O painel mostra o que digitar no aplicativo.
+
+- **Privacidade:** os avisos passam pelo ntfy.sh, um serviço de terceiros, que os guarda por 12 horas. Eles não citam títulos, endereços nem senhas. Quem souber o nome do tópico também os recebe; por isso ele é sorteado. Para trocar de tópico, desative e ative de novo.
+- **O que não gera aviso:** se o servidor ficar sem energia ou sem internet, ele não consegue enviar nada.
+
 ## Segurança
 
 O serviço roda como root, porque precisa montar discos, instalar drivers e controlar o Docker. Trate o acesso ao painel como acesso ao servidor:
@@ -112,9 +124,10 @@ python3 tests/e2e/browser.py /tmp/telas          # percorre a página em um nave
 python3 tests/e2e/update.py                      # atualiza versões antigas reais, volta, quebra e derruba
 python3 tests/e2e/audio.py                       # o que "dublado" e "legendado" baixariam, com um site de busca falso
 python3 tests/e2e/providers.py                   # o gluetun aceita o que geramos para cada provedor?
+python3 tests/e2e/alerts.py --vpn /tmp/wg.conf   # derruba a VPN, enche um disco e confere os avisos
 python3 tests/e2e/run.py --clean && tests/e2e/fake-vpn.sh down
 ```
 
-Os testes não cobrem a instalação do driver NVIDIA, a montagem de um disco físico, a conexão com provedores de VPN reais nem o Watchtower em uso.
+Os testes não cobrem a instalação do driver NVIDIA, a montagem de um disco físico, a conexão com provedores de VPN reais, o Watchtower em uso nem a chegada de um aviso a um celular de verdade.
 
 A fonte Barlow é distribuída sob a [SIL Open Font License](homelab_wizard/web/fonts/OFL.txt).

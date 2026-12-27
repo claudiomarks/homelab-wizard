@@ -3,6 +3,7 @@ import os
 import sys
 
 from . import __version__, system
+from .alerts import Watcher
 from .auth import Auth, hash_secret, new_setup_code, normalize_code
 from .installer import Installer
 from .server import App, serve
@@ -34,9 +35,11 @@ def main():
         config["puid"], config["pgid"] = opt.uid, opt.gid if opt.gid is not None else opt.uid
         if config["timezone"] == "Etc/UTC":
             config["timezone"] = system.timezone()
-        store.set_config(config)
-    app = App(store, Auth(store), Installer(store, opt), opt)
-    server = serve(app, opt.host, opt.port)
+        if config != store.config:
+            store.set_config(config)
+    inst = Installer(store, opt)
+    server = serve(App(store, Auth(store), inst, opt), opt.host, opt.port)
+    Watcher(store, inst).start()
     print(f"homelab-wizard {__version__}: http://{system.lan_address()}:{opt.port}", file=sys.stderr, flush=True)
     try:
         server.serve_forever()

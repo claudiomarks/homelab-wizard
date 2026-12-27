@@ -77,9 +77,10 @@ class Store:
         self._state["config"] = complete(self._state.get("config", {}))
         self._secrets = self._read("secrets.json", {})
         keys = self._secrets.setdefault("api_keys", {})
-        for name in API_KEY_SERVICES:
-            keys.setdefault(name, secrets.token_hex(16))
-        self._write_secrets()
+        missing = [name for name in API_KEY_SERVICES if name not in keys]
+        if missing:  # gravar sem precisar impediria o painel de abrir com o disco cheio
+            keys.update((name, secrets.token_hex(16)) for name in missing)
+            self._write_secrets()
 
     def _path(self, name):
         return os.path.join(self.dir, name)
@@ -121,6 +122,11 @@ class Store:
     def get(self, key, default=None):
         with self.lock:
             return copy.deepcopy(self._state.get(key, default))
+
+    def set(self, key, value):
+        with self.lock:
+            self._state[key] = copy.deepcopy(value)
+            self._write_state()
 
     def set_config(self, config):
         with self.lock:
