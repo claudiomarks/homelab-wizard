@@ -137,7 +137,8 @@ def flow(p):
     p.click("Continuar")
 
     p.title("Quais serviços")
-    p.check("Sonarr Animes vem desligado", not g.get_by_role("checkbox", name="Sonarr Animes").is_checked())
+    p.check("animes vêm junto das séries", g.get_by_role("radio", name="Junto das séries").is_checked())
+    p.pick("radio", "Em pasta própria")
     p.pick("checkbox", "Lidarr", False)
     ports = ["deluge", "prowlarr", "sonarr", "radarr", "jellyfin", "seerr", "sonarr_anime", "lidarr", "bazarr"]
     for i, name in enumerate(ports):
@@ -216,14 +217,16 @@ def panel(p):
 
 
 def change(p):
-    """Muda a configuração pelo painel, no celular: liga o Sonarr de animes e escolhe 4K."""
+    """Muda a configuração pelo painel, no celular: separa o Sonarr de animes e escolhe 4K."""
     g = p.g
     p.click("Mudar configuração")
     p.title("Onde ficam")
     p.fits("mídias no celular")
     p.click("Continuar")
     p.title("Quais serviços")
-    p.pick("checkbox", "Sonarr Animes")
+    p.check("lembra a pasta própria", g.get_by_role("radio", name="Em pasta própria").is_checked())
+    p.pick("radio", "Em um Sonarr separado")
+    p.check("explica o que acontece com os animes de antes", g.get_by_text("vale para os próximos animes").count() == 1)
     p.check("explica o pedido de animes", g.get_by_text("abra “Avançado”").count() == 1)
     p.fits("serviços no celular")
     p.shot("11-servicos-celular")

@@ -83,11 +83,12 @@ def ensure_profile(app, quality):
     app.post("/qualityprofile", profile)
 
 
-def configure(name, port, key, folder, quality, deluge, username, password):
+def configure(name, port, key, folders, quality, deluge, username, password):
     app = wait_ready(name, port, key)
     if name != "lidarr":
         ensure_profile(app, quality)
-    if folder not in [r["path"].rstrip("/") for r in app.get("/rootfolder")]:
+    existing = [r["path"].rstrip("/") for r in app.get("/rootfolder")]
+    for folder in [f for f in folders if f not in existing]:
         body = {"path": folder}
         if name == "lidarr":
             body.update(name="Music", defaultMetadataProfileId=app.get("/metadataprofile")[0]["id"],

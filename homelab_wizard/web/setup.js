@@ -6,6 +6,8 @@ import { rack } from "./rack.js";
 const DRAFT = "homelab-wizard-draft";
 // Tamanho típico de um filme de duas horas, no meio da faixa que o texto informa.
 const MOVIE_SIZE = { "720p": 4e9, "1080p": 9e9, "2160p": 27e9 };
+const ANIME_MODES = ["shows", "folder", "server"];
+const animeMode = (c) => (c.services.sonarr_anime ? "server" : c.anime_folder ? "folder" : "shows");
 const GPU_NAMES = { nvidia: "NVIDIA", intel: "Intel", amd: "AMD" };
 
 export function setup(root, system, { onInstall, onCancel }) {
@@ -16,6 +18,7 @@ export function setup(root, system, { onInstall, onCancel }) {
     if (config.timezone === "Etc/UTC") config.timezone = system.timezone;
     config.gpu = system.gpus.find((g) => g.ready || g.vendor === "nvidia")?.vendor || "none";
   }
+  const animeBefore = editing && animeMode(config);
   // Senha e credenciais ficam só na memória desta aba.
   const secret = { password: "", current: "", vpn: {} };
   let storage = null;
@@ -197,19 +200,35 @@ export function setup(root, system, { onInstall, onCancel }) {
       return el("span", { class: "number" }, input);
     };
     const text = (id) => el("span", { class: "text" }, el("strong", {}, serviceName(id)), el("span", { class: "hint" }, t(`about.${id}`)));
-    // O Seerr não escolhe sozinho entre dois Sonarr.
-    const animeNote = el("div");
-    const anime = () => animeNote.replaceChildren(...(config.services.sonarr_anime ? [note("plain", t("services.anime_note"))] : []));
-    anime();
+    const animeNotes = el("div", { class: "stack" });
+    const explainAnime = () => {
+      const mode = animeMode(config);
+      animeNotes.replaceChildren(...[
+        mode === "server" && note("plain", t("anime.server_note")), // o Seerr não escolhe sozinho entre dois Sonarr
+        editing && mode !== animeBefore && note("plain", t(animeBefore === "server" ? "anime.left_server" : "anime.kept")),
+      ].filter(Boolean));
+    };
+    explainAnime();
+    const anime = (mode) => el("div", { class: "choice" },
+      el("input", { type: "radio", name: "anime", id: `anime-${mode}`, checked: animeMode(config) === mode, onchange: () => {
+        config.anime_folder = mode === "folder";
+        config.services.sonarr_anime = mode === "server";
+        explainAnime();
+        refreshRack();
+      } }),
+      el("label", { for: `anime-${mode}`, class: "text" }, el("strong", {}, t(`anime.${mode}`)), el("span", { class: "hint" }, t(`anime.${mode}_hint`))),
+      mode === "server" && port("sonarr_anime"));
     return [
       el("section", { class: "stack" }, el("h2", {}, t("services.base")),
         el("div", { class: "choices" }, all.filter(([, s]) => !s.optional).map(([id]) => el("div", { class: "choice" }, text(id), port(id))))),
+      el("section", { class: "stack" }, el("h2", {}, t("anime.title")),
+        el("div", { class: "choices", role: "radiogroup", "aria-label": t("anime.title") }, ANIME_MODES.map(anime)), animeNotes),
       el("section", { class: "stack" }, el("h2", {}, t("services.optional")),
-        el("div", { class: "choices" }, all.filter(([, s]) => s.optional).map(([id]) => {
-          const box = el("input", { type: "checkbox", id: `s-${id}`, checked: config.services[id], onchange: () => { config.services[id] = box.checked; anime(); refreshRack(); } });
+        el("div", { class: "choices" }, all.filter(([id, s]) => s.optional && id !== "sonarr_anime").map(([id]) => {
+          const box = el("input", { type: "checkbox", id: `s-${id}`, checked: config.services[id], onchange: () => { config.services[id] = box.checked; refreshRack(); } });
           const label = el("label", { for: `s-${id}`, class: "text" }, ...text(id).childNodes);
           return el("div", { class: "choice" }, box, label, port(id));
-        })), animeNote),
+        }))),
       el("details", {}, el("summary", {}, t("services.torrent_summary")),
         el("div", { class: "choices" }, el("div", { class: "choice" }, text("torrent"), port("torrent")))),
       el("p", { class: "hint" }, t("services.ports_hint")),
@@ -391,7 +410,7 @@ export function setup(root, system, { onInstall, onCancel }) {
 
   function drawReview() {
     const on = Object.entries(system.services).filter(([id, s]) => !s.optional || config.services[id]).map(([id]) => serviceName(id));
-    const rows = [["step.media", config.paths.data], ["step.services", on.join(", ")],
+    const rows = [["step.media", config.paths.data], ["step.services", on.join(", ")], ["anime.title", t(`anime.${animeMode(config)}`)],
       ["step.vpn", config.vpn.enabled ? t(config.vpn.mode === "file" ? "review.vpn_file" : "review.vpn_provider", { name: t(`provider.${config.vpn.provider}`) }) : t("vpn.none")],
       ["review.quality", t(`quality.${config.quality}`)], ["gpu.title", GPU_NAMES[config.gpu] || t("gpu.none")], ["step.account", config.username]];
     return [

@@ -16,16 +16,17 @@ import urllib.request
 from . import backup, compose, settings, system
 from .apps import arr, bazarr, deluge, jellyfin, seerr
 from .auth import hash_secret
-from .catalog import (GLUETUN_IMAGE, LIBRARY, SERVICES, TORRENT_DIRS, behind_vpn, enabled_services,
-                      internal_host)
+from .catalog import (GLUETUN_IMAGE, SERVICES, TORRENT_DIRS, behind_vpn, enabled_services, internal_host,
+                      libraries)
 from .errors import WizardError
-from .state import write_private
+from .state import DEFAULT_CONFIG, merge, write_private
 
 NVIDIA_KEYRING = "/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg"
 NVIDIA_LIST = "/etc/apt/sources.list.d/nvidia-container-toolkit.list"
 NVIDIA_REPO = "https://nvidia.github.io/libnvidia-container"
 BACKUP_IMAGES = "homelab-wizard-backup"
 CHECK_SECONDS = 180
+PULL_WAITS = (3, 10)
 # O Jellyfin otimiza o banco de dados ao desligar; matá-lo no meio estragaria a cópia limpa.
 STOP = ["--timeout", "120"]
 APT_ENV = {**os.environ, "DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "a"}
@@ -200,7 +201,7 @@ class Installer:
 
     def start_restore(self, backup_id):
         found = backup.load(self.backups, backup_id)
-        config = found["config"]
+        config = merge(DEFAULT_CONFIG, found["config"])  # o backup pode ser de antes de uma opção existir
         # Ligado, o Watchtower traria de volta a versão que a pessoa acabou de desfazer.
         config["services"]["watchtower"] = False
         with self.lock:
@@ -308,9 +309,8 @@ class Installer:
 
     def data_dirs(self, config):
         data = config["paths"]["data"]
-        enabled = enabled_services(config)
         return [data] + [os.path.join(data, d) for d in TORRENT_DIRS] + \
-               [os.path.join(data, d) for n, d in LIBRARY.items() if n in enabled]
+               [data + path.removeprefix("/data") for path in libraries(config).values()]
 
     def step_folders(self, config):
         uid, gid = config["puid"], config["pgid"]
@@ -337,12 +337,12 @@ class Installer:
         self.use_images(self.running_images())
         missing = [n for n, s in self.build(config)[0]["services"].items() if not image_id(s["image"])]
         if missing:
-            self.stream(self.compose_cmd("pull", *missing), timeout=3600)
+            insist(lambda: self.stream(self.compose_cmd("pull", *missing), timeout=3600))
 
     def step_update_pull(self, config):
         images = self.running_images()
         try:
-            self.stream(self.compose_cmd("pull"), timeout=3600)
+            insist(lambda: self.stream(self.compose_cmd("pull"), timeout=3600))
         except WizardError:
             self.use_images(images)
             raise
@@ -390,7 +390,7 @@ class Installer:
             if not image_id(i["id"]):  # alguém limpou as imagens antigas; o registro costuma ter
                 if not i["digest"]:
                     raise WizardError("backup_image_missing", 502, service=service)
-                self.stream(["docker", "pull", "-q", i["digest"]], timeout=1800)
+                insist(lambda: self.stream(["docker", "pull", "-q", i["digest"]], timeout=1800))
         undone = {i["id"] for i in self.running_images().values()}
         self._job({"kind": "restore", "id": found["id"]})
         self.stream(self.compose_cmd("down", "--remove-orphans", *STOP), timeout=300)
@@ -478,8 +478,11 @@ class Installer:
                          compose.torrent_port(config))
 
     def step_arr(self, config, name):
+        folders = [libraries(config)[name]]
+        if name == "sonarr" and config["anime_folder"]:
+            folders.append(libraries(config)["sonarr_anime"])
         arr.configure(name, config["ports"][name], self.store.secret("api_keys")[name],
-                      "/data/" + LIBRARY[name], config["quality"], internal_host(config, "deluge"), config["username"],
+                      folders, config["quality"], internal_host(config, "deluge"), config["username"],
                       self.store.secret("app_password"))
 
     def step_prowlarr(self, config):
@@ -498,20 +501,31 @@ class Installer:
                          self.store.secret("app_password"), config["language"], keys["sonarr"], keys["radarr"])
 
     def step_jellyfin(self, config):
-        folders = {n: "/data/" + d for n, d in LIBRARY.items() if n in enabled_services(config)}
         device = system.render_node(config["gpu"]) if config["gpu"] in ("intel", "amd") else None
         jellyfin.configure(config["ports"]["jellyfin"], config["username"], self.store.secret("app_password"),
-                           config["language"], folders, config["gpu"], device)
+                           config["language"], libraries(config), config["gpu"], device)
 
     def step_seerr(self, config):
         keys = self.store.secret("api_keys")
-        arrs = {n: (keys[n], "/data/" + LIBRARY[n], SERVICES[n]["port"], config["ports"][n])
+        folders = libraries(config)
+        arrs = {n: (keys[n], folders[n], SERVICES[n]["port"], config["ports"][n])
                 for n in ("radarr", "sonarr", "sonarr_anime") if n in enabled_services(config)}
         seerr.configure(config["ports"]["seerr"], config["username"], self.store.secret("app_password"),
-                        config["language"], config["quality"], arrs)
+                        config["language"], config["quality"], arrs,
+                        folders["sonarr_anime"] if config["anime_folder"] else None)
 
 
 # ---------------------------------------------------------------- funções soltas
+
+def insist(download):
+    """O registro às vezes recusa por excesso de pedidos. Repetir aproveita o que já foi baixado."""
+    for wait in PULL_WAITS:
+        try:
+            return download()
+        except WizardError:
+            time.sleep(wait)
+    return download()
+
 
 def image_id(ref):
     """Id local da imagem, ou None se ela não está neste servidor."""
@@ -584,7 +598,7 @@ def test_vpn(env, project):
     """Sobe um gluetun temporário com as credenciais informadas e o remove em seguida."""
     name = f"{project}-vpntest-{os.getpid()}"
     if system.run(["docker", "image", "inspect", GLUETUN_IMAGE], check=False).returncode:
-        system.run(["docker", "pull", "-q", GLUETUN_IMAGE], timeout=300)
+        insist(lambda: system.run(["docker", "pull", "-q", GLUETUN_IMAGE], timeout=300))
     with tempfile.TemporaryDirectory() as tmp:
         envfile = os.path.join(tmp, "env")
         write_private(envfile, "".join(f"{k}={v}\n" for k, v in env.items()))

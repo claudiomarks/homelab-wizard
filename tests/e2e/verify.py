@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.parse
 import uuid
 
@@ -14,7 +15,7 @@ from homelab_wizard.apps.bazarr import read_key  # noqa: E402
 from homelab_wizard.apps.deluge import Deluge  # noqa: E402
 from homelab_wizard.apps.http import Client  # noqa: E402
 from homelab_wizard.apps.jellyfin import CLIENT  # noqa: E402
-from homelab_wizard.catalog import QUALITIES  # noqa: E402
+from homelab_wizard.catalog import QUALITIES, libraries  # noqa: E402
 from homelab_wizard.errors import WizardError  # noqa: E402
 from run import PASSWORD, USER  # noqa: E402
 
@@ -89,7 +90,7 @@ s = j.post("/Users/AuthenticateByName", {"Username": USER, "Pw": PASSWORD})
 j.headers["Authorization"] = f'{CLIENT}, Token="{s["AccessToken"]}"'
 libs = {l["Name"]: l["Locations"] for l in j.get("/Library/VirtualFolders")}
 # Desligar um serviço não apaga a biblioteca dele: os arquivos continuam no disco.
-wanted = {"/data/" + {"radarr": "movies", "sonarr": "shows", "sonarr_anime": "animes", "lidarr": "music"}[n] for n in arrs}
+wanted = set(libraries(config).values())
 check("Jellyfin: bibliotecas", wanted <= {p for l in libs.values() for p in l}, libs)
 hw = j.get("/System/Configuration/encoding")["HardwareAccelerationType"]
 check("Jellyfin: aceleração", hw == {"nvidia": "nvenc", "none": "none", "intel": "qsv", "amd": "vaapi"}[config["gpu"]], hw)
@@ -106,6 +107,22 @@ check("Seerr: Radarr e Sonarr", len(e.get("/settings/radarr")) == 1
       and len(e.get("/settings/sonarr")) == 1 + ("sonarr_anime" in arrs))
 check("Seerr: pede na qualidade escolhida", all(x["activeProfileName"] == QUALITIES[config["quality"]]["profile"]
                                                for k in ("radarr", "sonarr") for x in e.get(f"/settings/{k}")))
+sonarr = Arr("sonarr", ports["sonarr"], keys["sonarr"])
+anime_folder = "/data/animes" if config["anime_folder"] else "/data/shows"
+check("Sonarr: pastas raiz", {"/data/shows", anime_folder} <= {r["path"].rstrip("/") for r in sonarr.get("/rootfolder")})
+# Pedidos de verdade, com os dados do TMDB; sem indexers, nada é baixado.
+for title, tmdb, tvdb, folder, kind in (("Frieren", 209867, 424536, anime_folder, "anime"),
+                                        ("Breaking Bad", 1396, 81189, "/data/shows", "standard")):
+    found = lambda: next((x for x in sonarr.get("/series") if x["tvdbId"] == tvdb), None)  # noqa: E731
+    if not found():
+        e.post("/request", {"mediaType": "tv", "mediaId": tmdb, "seasons": [1]})
+    for _ in range(30):
+        if found():
+            break
+        time.sleep(1)
+    series = found() or {}
+    check(f"pedido de {title} no Seerr vai para {folder}", series.get("path", "").startswith(folder + "/")
+          and series.get("seriesType") == kind, (series.get("path"), series.get("seriesType")))
 check("Seerr: bibliotecas ligadas", all(l["enabled"] for l in e.get("/settings/jellyfin/library")))
 
 if config["services"]["bazarr"]:

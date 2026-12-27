@@ -31,7 +31,7 @@ Requisitos: Ubuntu Server 22.04, 24.04 ou 26.04, x86_64 e um usuário comum alé
 | Seerr | Onde a família faz pedidos | base |
 | Gluetun | VPN dos downloads | se você usar VPN |
 | Lidarr e Bazarr | Músicas e legendas | opcional |
-| Sonarr Animes | Um segundo Sonarr só para animes | opcional, desligado por padrão |
+| Sonarr Animes | Um segundo Sonarr só para animes | opcional, desligado por padrão; [há outro jeito de separar](#como-funciona) |
 | Watchtower | Atualização automática ([fork mantido](https://github.com/nicholas-fedor/watchtower)) | opcional |
 
 A configuração inclui:
@@ -47,7 +47,10 @@ A configuração inclui:
 
 - **VPN:** com ela ligada, Deluge, Prowlarr e FlareSolverr usam a rede do Gluetun. Se o túnel cair, eles ficam sem internet e o resto continua funcionando.
 - **Qualidade:** HD (720p), Full HD (1080p) ou 4K (2160p). Se um título não existir na qualidade escolhida, vem a mais próxima abaixo, que é trocada quando a melhor aparecer. Cópias integrais de Blu-ray (remux) ficam de fora pelo tamanho. Mudar a escolha vale para os próximos títulos; os que já estão na biblioteca não são baixados de novo.
-- **Animes:** sem o Sonarr Animes, eles ficam junto das séries. Com ele, escolha o servidor Sonarr Animes em "Avançado" ao pedir pelo Seerr, que não faz essa separação sozinho.
+- **Animes:** você escolhe entre três formas. Mudar depois vale para os próximos animes; os que já estão na biblioteca não são movidos.
+  - *Junto das séries*, o padrão.
+  - *Em pasta própria:* o Seerr reconhece os animes e os manda para a pasta certa, e o Jellyfin ganha a biblioteca Animes.
+  - *Em um Sonarr separado:* para quem quer ajustes próprios. Em cada pedido no Seerr, é preciso escolher o servidor em "Avançado", e o Bazarr não busca legendas para ele.
 - **Pastas:** downloads e bibliotecas ficam sob a mesma raiz, montada como `/data` em todos os containers. Por isso os arquivos entram na biblioteca por hardlink, sem ocupar espaço em dobro.
 - **Discos:** a ferramenta monta discos já formatados e os registra em `/etc/fstab`, com cópia de segurança do arquivo. Ela nunca formata nem apaga.
 - **Atualizar:** o botão "Atualizar serviços" baixa as versões novas, para os serviços, faz um backup e só então atualiza. Se algo quebrar, "Voltar para este ponto" devolve as versões, os ajustes e as opções daquele momento. Ver [Backups](#backups).

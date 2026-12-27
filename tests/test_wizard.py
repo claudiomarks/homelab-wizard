@@ -16,9 +16,9 @@ from unittest import mock
 import yaml
 
 from homelab_wizard import backup, compose, installer, server, settings, system, vpn
-from homelab_wizard.apps import arr
+from homelab_wizard.apps import arr, seerr
 from homelab_wizard.auth import Auth, hash_secret, new_setup_code, normalize_code
-from homelab_wizard.catalog import QUALITIES, WIREGUARD_NEEDS
+from homelab_wizard.catalog import QUALITIES, WIREGUARD_NEEDS, libraries
 from homelab_wizard.errors import WizardError
 from homelab_wizard.state import DEFAULT_CONFIG, Store, merge
 
@@ -118,6 +118,50 @@ class QualityTest(Case):
             store.set_config({"services": {"sonarr_anime": True}})  # instalado antes de existir a escolha
             again = Store(d).config
             self.assertEqual((again["quality"], again["services"]["sonarr_anime"]), ("1080p", True))
+            self.assertFalse(again["anime_folder"])
+
+
+class AnimeTest(Case):
+    def test_libraries(self):
+        base = {"radarr": "/data/movies", "sonarr": "/data/shows", "lidarr": "/data/music"}
+        self.assertEqual(libraries(config()), base)
+        apart = base | {"sonarr_anime": "/data/animes"}
+        self.assertEqual(libraries(config(anime_folder=True)), apart)
+        self.assertEqual(libraries(config(services={"sonarr_anime": True})), apart)
+        inst = installer.Installer.__new__(installer.Installer)
+        self.assertIn("/mnt/d/data/animes", inst.data_dirs(config(anime_folder=True)))
+        self.assertNotIn("/mnt/d/data/animes", inst.data_dirs(config()))
+        self.assertNotIn("sonarr_anime", compose.build(config(anime_folder=True), "p", {}, {})[0]["services"])
+
+    def test_one_choice_at_a_time(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(system, "SYSTEM_DIRS", []):
+            store = Store(d + "/state")
+            body = {"paths": {"data": d + "/data", "appdata": d + "/appdata"}, "username": "ana", "password": "x" * 12}
+            for given, expected in (({"anime_folder": True}, (True, False)),
+                                    ({}, (True, False)),  # uma página antiga não conhece a opção
+                                    ({"anime_folder": True, "services": {"sonarr_anime": True}}, (False, True)),
+                                    ({"anime_folder": False, "services": {"sonarr_anime": False}}, (False, False))):
+                new = settings.apply(store, {**body, **given})
+                self.assertEqual((new["anime_folder"], new["services"]["sonarr_anime"]), expected)
+
+    def test_seerr_sends_anime_to_its_folder(self):
+        sent = {}
+
+        class Fake:
+            def __init__(self, *a, **kw): pass
+            def wait(self, path): return {"initialized": True, "mediaServerType": 2}
+            def get(self, path): return {"initialized": True} if path.endswith("public") else []
+            def post(self, path, body=None): sent.setdefault(path, []).append(body)
+        profiles = types.SimpleNamespace(get=lambda path: [{"id": 7, "name": "Full HD (1080p)"}])
+        both = {n: ("k", "/data/" + f, 1, 2) for n, f in (("sonarr", "shows"), ("sonarr_anime", "animes"))}
+        with mock.patch.object(seerr, "Client", Fake), mock.patch.object(seerr, "Arr", lambda *a: profiles):
+            for arrs, folder, expected in (
+                    ({"sonarr": both["sonarr"]}, None, [("/data/shows", "/data/shows")]),
+                    ({"sonarr": both["sonarr"]}, "/data/animes", [("/data/shows", "/data/animes")]),
+                    (both, None, [("/data/shows", "/data/shows"), ("/data/animes", "/data/animes")])):
+                sent.clear()
+                seerr.configure(1, "ana", "x", "pt-BR", "1080p", arrs, folder)
+                self.assertEqual([(b["activeDirectory"], b["activeAnimeDirectory"]) for b in sent["/settings/sonarr"]], expected)
 
 
 class ComposeTest(Case):
@@ -450,11 +494,16 @@ class UpdateTest(Case):
         self.assertIsNone(self.store.get("job"))
 
         self.db.write_text("depois")
+        manifest = pathlib.Path(inst.backups, saved["id"], "manifest.json")
+        older = json.loads(manifest.read_text())
+        del older["config"]["anime_folder"]  # backup feito antes de a opção existir
+        manifest.write_text(json.dumps(older))
         self.store.set_phase("done", applied=merge(self.store.applied, {"services": {"watchtower": True}}))
         inst.start_restore(saved["id"])
         self.assertIsNone(self.wait(inst))
         self.assertEqual((self.db.read_text(), self.running["sonarr"]), ("antes", "velha"))
         self.assertFalse(self.store.applied["services"]["watchtower"])
+        self.assertIs(self.store.config["anime_folder"], False)
         self.assertIn("rmi nova", self.commands)  # a versão desfeita não fica ocupando disco
 
         self.commands.clear()
@@ -495,6 +544,17 @@ class UpdateTest(Case):
             self.assertIsNone(self.wait(inst))
             self.assertEqual(self.running["sonarr"], expected)
             self.assertIsNone(self.store.get("job"))
+
+    def test_registry_refusal_is_retried(self):
+        busy = WizardError("command_failed", 500, detail="error from registry: retry-after: 1ms")
+        inst = self.make()
+        with mock.patch.object(installer, "PULL_WAITS", (0, 0)):
+            with mock.patch.object(inst, "stream", side_effect=[busy, busy, None]) as stream:
+                inst.step_pull(self.store.applied)
+                self.assertEqual(stream.call_count, 3)
+            with mock.patch.object(inst, "stream", side_effect=busy) as stream:  # sem internet, por exemplo
+                self.fails("command_failed", inst.step_pull, self.store.applied)
+                self.assertEqual(stream.call_count, 3)
 
     def test_changing_an_option_does_not_update(self):
         inst = self.make()
@@ -585,6 +645,7 @@ class TextsTest(Case):
         self.assertEqual([c for c in codes if "error." + c not in texts], [])
         script = "".join(f.read_text() for f in (root / "web").glob("*.js"))
         self.assertEqual([k for k in set(re.findall(r'\bt\("([^"$]+)"', script)) | {"quality." + q + s for q in QUALITIES for s in ("", "_hint")} | {
+            f"anime.{m}{s}" for m in ("shows", "folder", "server") for s in ("", "_hint")} | {
             f"{kind}.{k}" for kind in ("update", "restore") for k in ("title", "intro", "done", "failed")} if k not in texts], [])
 
 

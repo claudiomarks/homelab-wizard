@@ -69,6 +69,15 @@ def enabled_services(config):
     return [n for n, s in SERVICES.items() if not s.get("optional") or config["services"].get(n)]
 
 
+def libraries(config):
+    """{chave: pasta dentro dos containers} das bibliotecas em uso.
+
+    `sonarr_anime` é a dos animes, seja de um segundo Sonarr ou do comum com duas pastas.
+    """
+    used = enabled_services(config) + (["sonarr_anime"] if config["anime_folder"] else [])
+    return {n: "/data/" + folder for n, folder in LIBRARY.items() if n in used}
+
+
 def behind_vpn(config, name):
     return bool(config["vpn"]["enabled"] and SERVICES[name].get("vpn"))
 

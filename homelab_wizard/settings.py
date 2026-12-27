@@ -62,6 +62,7 @@ def apply(store, body):
     old = store.config
     new = merge(old, {k: v for k, v in body.items() if k in ("paths", "services", "ports", "vpn")})
     new["services"] = {n: bool(new["services"].get(n)) for n in OPTIONAL}
+    new["anime_folder"] = bool(body.get("anime_folder", old["anime_folder"])) and not new["services"]["sonarr_anime"]
     new["ports"] = {n: _port(new["ports"].get(n)) for n in DEFAULT_PORTS}
     if body.get("language") in LANGUAGES:
         new["language"] = body["language"]

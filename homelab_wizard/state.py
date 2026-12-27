@@ -15,6 +15,7 @@ DEFAULT_CONFIG = {
     "pgid": 1000,
     "paths": {"data": "", "appdata": "/opt/appdata"},
     "services": {name: name not in ("sonarr_anime", "watchtower") for name in OPTIONAL},
+    "anime_folder": False,  # animes em pasta própria, no Sonarr comum; não vale com o Sonarr Animes
     "quality": "1080p",
     "ports": dict(DEFAULT_PORTS),
     "vpn": {

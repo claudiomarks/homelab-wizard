@@ -14,8 +14,12 @@ def _target(name, quality, key, folder, port, external):
             "is4k": False, "tags": [], "syncEnabled": True, "preventSearch": False}
 
 
-def configure(port, username, password, language, quality, arrs):
-    """`arrs`: {nome: (chave, pasta, porta interna, porta publicada)}."""
+def configure(port, username, password, language, quality, arrs, anime_folder=None):
+    """`arrs`: {nome: (chave, pasta, porta interna, porta publicada)}.
+
+    `anime_folder`: pasta do Sonarr comum para onde vão os pedidos de anime; o Seerr reconhece um
+    anime pela palavra-chave dele no TMDB.
+    """
     api = Client("seerr", port, "/api/v1")
     public = api.wait("/settings/public")
     login = {"username": username, "password": password}
@@ -42,7 +46,8 @@ def configure(port, username, password, language, quality, arrs):
         else:
             body.update(enableSeasonFolders=True, activeAnimeProfileId=body["activeProfileId"],
                         activeAnimeProfileName=body["activeProfileName"],
-                        activeAnimeDirectory=body["activeDirectory"])
+                        activeAnimeDirectory=name == "sonarr" and anime_folder or body["activeDirectory"],
+                        animeSeriesType="anime")
         if current:
             api.put(f"/settings/{kind}/{current['id']}", body)
         else:

@@ -132,6 +132,7 @@ def main():
     p.add_argument("--vpn")
     p.add_argument("--gpu", default="none")
     p.add_argument("--quality", default="1080p")
+    p.add_argument("--anime", choices=["shows", "folder", "server"], help="padrão: server, ou shows com --minimal")
     p.add_argument("--project", default="hwtest")
     p.add_argument("--base-port", type=int, default=28000)
     p.add_argument("--minimal", action="store_true")
@@ -151,11 +152,13 @@ def main():
         assert api("POST", "/api/login", {"code": code})["ok"]
         system = api("GET", "/api/system")
         ports = {n: a.base_port + 1 + i for i, n in enumerate(system["config"]["ports"])}
+        anime = a.anime or ("shows" if a.minimal else "server")
         config = {
             "language": "pt-BR", "timezone": "America/Sao_Paulo", "gpu": a.gpu, "ports": ports,
-            "quality": a.quality,
+            "quality": a.quality, "anime_folder": anime == "folder",
             "paths": {"data": f"{work}/data", "appdata": f"{work}/appdata"},
-            "services": {n: not a.minimal for n in ("sonarr_anime", "lidarr", "bazarr")} | {"watchtower": False},
+            "services": {n: not a.minimal for n in ("lidarr", "bazarr")} | {"watchtower": False,
+                                                                            "sonarr_anime": anime == "server"},
             "vpn": {"enabled": bool(a.vpn), "mode": "file"}, "username": USER, "password": PASSWORD,
         }
         if a.vpn:

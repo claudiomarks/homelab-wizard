@@ -55,7 +55,10 @@ python3 tests/e2e/providers.py               # ao mexer em provedores ou credenc
 - Ligar ou desligar a VPN, ou trocar portas entre serviços, muda o dono de uma porta. O Docker recusa a troca a quente; por isso existe `release_ports()`.
 - Cada qualidade tem um perfil próprio no Sonarr e no Radarr. Não edite um perfil existente ao mudar a escolha: os títulos presos a ele seriam baixados de novo.
 - A ordem e os nomes das qualidades diferem entre Sonarr e Radarr (o Radarr não informa a resolução do DVD). Monte o perfil a partir de `/qualityprofile/schema`.
-- O Seerr nunca escolhe entre dois Sonarr: pedidos de anime vão para o servidor padrão.
+- O Seerr nunca escolhe entre dois Sonarr: pedidos de anime vão para o servidor padrão. Dentro dele, separa pela palavra-chave de anime do TMDB e usa `activeAnimeDirectory`.
+- Animes têm três modos: `anime_folder` (pasta própria no Sonarr comum), `services.sonarr_anime` (segundo Sonarr) ou nenhum. `libraries()` traduz isso em pastas, com a chave `sonarr_anime` nos dois primeiros.
+- Opção nova na configuração entra em `DEFAULT_CONFIG`: instalações e backups antigos não a têm e são completados por ele.
+- O registro do GitHub recusa downloads de vez em quando ("retry-after"). Baixe imagens sempre por `insist()`.
 - O gluetun termina quando recusa a configuração; `vpn_error()` mostra o motivo que ele deu.
 - O Deluge só aceita labels com `a-z`, `0-9` e `-`: `sonarr_anime` vira `sonarr-anime`.
 - A página do Deluge só reconecta ao daemon após reiniciar se `default_daemon` estiver definido.
