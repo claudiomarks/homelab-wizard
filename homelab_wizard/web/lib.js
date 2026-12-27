@@ -60,10 +60,15 @@ export function explain(error) {
     console.error(error);
     return t("error.unexpected", { detail: error.message });
   }
-  const params = { ...error.params };
-  if (params.app) params.app = serviceName(params.app);
-  if (params.service) params.service = serviceName(params.service);
-  return t(`error.${error.code}`, params);
+  return errorText(error.code, error.params);
+}
+
+export function errorText(code, given) {
+  const params = { ...given };
+  for (const key of ["app", "service"]) if (params[key]) params[key] = serviceName(params[key]);
+  if (params.services) params.services = params.services.split(" ").map(serviceName).join(", ");
+  for (const key of ["need", "free"]) if (params[`${key}_bytes`]) params[key] = size(Number(params[`${key}_bytes`]));
+  return t(`error.${code}`, params);
 }
 
 export function size(bytes) {
@@ -94,6 +99,17 @@ export function asyncButton(label, busyLabel, action, onerror, kind = "") {
     }
   }, kind);
   return b;
+}
+
+// Pergunta antes de uma ação com efeito; `action` só roda se a pessoa confirmar.
+export function confirm(title, text, label, action) {
+  const problem = el("div");
+  const dialog = el("dialog", { "aria-label": title, onclose: () => dialog.remove() }, el("div", { class: "stack" },
+    el("h2", {}, title), text.map((p) => el("p", {}, p)), problem,
+    el("div", { class: "actions" }, asyncButton(label, t("confirm.busy"), async () => { await action(); dialog.close(); }, (n) => problem.replaceChildren(n)),
+      button(t("confirm.cancel"), () => dialog.close(), "quiet"))));
+  document.body.append(dialog);
+  dialog.showModal();
 }
 
 export function field(label, input, hint) {

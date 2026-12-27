@@ -1,5 +1,5 @@
 // Depois das escolhas: acompanhar a instalação, escolher indexers e usar o painel.
-import { api, asyncButton, button, el, explain, has, note, serviceName, size, t } from "./lib.js";
+import { api, asyncButton, button, confirm, el, errorText, explain, has, note, serviceName, size, t } from "./lib.js";
 import { rack } from "./rack.js";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -10,18 +10,32 @@ function header(...extra) {
 }
 
 // Containers sobem juntos na etapa "start"; cada um acende quando a configuração dele termina.
-function rackStates(steps, services) {
+function rackStates({ steps, error }, services) {
   const by = Object.fromEntries(steps.map((s) => [s.id, s.status]));
-  const states = {};
+  const silent = (error?.params?.services || "").split(" ");
   const led = { done: "on", running: "busy", failed: "fail" };
-  for (const id of Object.keys(services)) {
-    states[id] = by[id] ? led[by[id]] || (by.start === "done" ? "busy" : "off") : by.start === "done" ? "on" : "off";
-  }
-  states.gluetun = led[by.vpn] || "off";
-  return states;
+  const started = by.start === "done";
+  // Numa atualização, tudo segue no ar até o backup começar, e volta se ele falhar.
+  const untouched = ["pending", "failed"].includes(by.backup);
+  const all = started ? (by.update_check === "running" ? "busy" : "on") : untouched ? "on" : "off";
+  return Object.fromEntries([...Object.keys(services), "gluetun"].map((id) => {
+    const own = by[id === "gluetun" ? "vpn" : id];
+    return [id, silent.includes(id) ? "fail" : own ? led[own] || (started ? "busy" : "off") : all];
+  }));
 }
 
-export async function installing(root, system, { onDone, onChange }) {
+const restore = (id) => api("POST", "/api/panel/restore", { id });
+const when = (backup) => new Date(backup.created * 1000).toLocaleString(document.documentElement.lang, { dateStyle: "long", timeStyle: "short" });
+
+function askRestore(backup, onStart) {
+  confirm(t("restore.ask", { date: when(backup) }), [t("restore.ask_text"), t("restore.ask_media")], t("backups.restore"), async () => {
+    await restore(backup.id);
+    onStart();
+  });
+}
+
+// Acompanha a instalação, uma atualização ou a volta a um backup: são todas etapas do mesmo tipo.
+export async function installing(root, system, { onDone, onChange, onPanel }) {
   const list = el("ol", { class: "progress" });
   const aside = el("aside");
   const result = el("div", { class: "stack", "aria-live": "polite" });
@@ -37,9 +51,10 @@ export async function installing(root, system, { onDone, onChange }) {
   const lines = [];
   let last = "";
   const disk = await api("POST", "/api/storage", system.config.paths).then((s) => s.data).catch(() => null);
+  const again = () => installing(root, system, { onDone, onChange, onPanel });
   const retry = (label) => asyncButton(label, t("review.starting"), async () => {
     await api("POST", "/api/install");
-    installing(root, system, { onDone, onChange });
+    again();
   }, (n) => result.append(n));
 
   for (;;) {
@@ -60,23 +75,42 @@ export async function installing(root, system, { onDone, onChange }) {
       log.textContent = lines.join("\n");
       if (stick) log.scrollTop = log.scrollHeight;
     }
-    const key = JSON.stringify(s.steps);
+    const key = JSON.stringify([s.steps, s.error]);
     if (key !== last) {
       last = key;
       list.replaceChildren(...s.steps.map((step) => el("li", { class: step.status },
         el("span", { class: "led", "aria-hidden": "true" }), el("span", {}, stepName(step.id)),
         el("span", { class: "hint" }, t(`status.${step.status}`)),
         step.note && el("span", { class: "extra" }, t(`note.${step.note}`)))));
-      aside.replaceChildren(rack({ services: system.services, config: system.config, disk, states: rackStates(s.steps, system.services) }));
+      aside.replaceChildren(rack({ services: system.services, config: system.config, disk, states: rackStates(s, system.services) }));
+    }
+    if (s.kind !== "install") {
+      title.textContent = t(`${s.kind}.title`);
+      intro.textContent = t(`${s.kind}.intro`);
     }
     if (s.running) {
       result.replaceChildren();
       await sleep(1000);
       continue;
     }
+    if (s.kind !== "install" && s.error) {
+      // Falhou antes de ligar as versões novas: tudo continua como estava.
+      const changed = s.steps.some((step) => ["start", "update_check"].includes(step.id) && step.status === "failed");
+      const { backups } = await api("GET", "/api/panel");
+      title.textContent = t(`${s.kind}.failed`);
+      intro.textContent = t(s.kind === "update" ? (changed ? "update.failed_after" : "update.failed_before") : "restore.failed_intro");
+      result.replaceChildren(note("bad", errorText(s.error.error, s.error.params)),
+        el("div", { class: "actions" },
+          backups[0] && (changed || s.kind === "restore") && button(t("backups.restore_last"), () => askRestore(backups[0], again)),
+          button(t("update.to_panel"), onPanel, "quiet")));
+      return;
+    }
     if (s.phase === "done") {
       if (s.steps.length) await sleep(800);
-      return onDone();
+      if (s.kind === "install") return onDone();
+      const idle = s.steps.some((step) => step.note === "up_to_date");
+      const recovered = s.steps.some((step) => step.id === "recover");
+      return onDone(t(idle ? "update.nothing" : recovered ? "update.recovered" : `${s.kind}.done`));
     }
     if (s.phase === "reboot") {
       title.textContent = t("reboot.title");
@@ -95,9 +129,7 @@ export async function installing(root, system, { onDone, onChange }) {
     title.textContent = t(resuming ? "resume.title" : "failed.title");
     intro.textContent = t(resuming ? "resume.intro" : "failed.intro");
     result.replaceChildren(...[
-      s.error && note("bad", t(`error.${s.error.error}`, {
-        ...s.error.params, app: serviceName(s.error.params.app || ""), service: serviceName(s.error.params.service || ""),
-      })),
+      s.error && note("bad", errorText(s.error.error, s.error.params)),
       el("div", { class: "actions" }, retry(t(resuming ? "resume.button" : "failed.retry")), button(t("failed.change"), onChange, "quiet")),
     ].filter(Boolean));
     return;
@@ -164,27 +196,21 @@ export async function indexers(root, { onDone }) {
     el("p", { class: "hint" }, t("indexers.private")));
 }
 
-export async function panel(root, system, { onChange, onIndexers, onLogout }) {
+export async function panel(root, system, { onChange, onIndexers, onLogout, onJob, message: arrived }) {
   const aside = el("aside");
   const apps = el("ul", { class: "apps" });
   const top = el("div", { class: "stack" });
-  const message = el("div");
+  const message = el("div", {}, arrived && note("good", arrived));
   const say = (n) => message.replaceChildren(n);
+  const backups = el("section", { class: "stack" });
   const title = el("h1", { tabindex: "-1" }, t("panel.title"));
-  const update = asyncButton(t("panel.update"), t("panel.updating"), async () => {
+  const updating = button(t("panel.update"), () => confirm(t("update.ask"), [t("update.ask_text")], t("panel.update"), async () => {
     await api("POST", "/api/panel/update");
-    let s;
-    do {
-      await sleep(1500);
-      s = await api("GET", "/api/install?since=999999999");
-    } while (s.running);
-    if (s.error) say(note("bad", t(`error.${s.error.error}`, s.error.params)));
-    else say(note("good", t("panel.updated")));
-    await refresh();
-  }, say, "quiet small");
+    onJob();
+  }), "quiet small");
   root.replaceChildren(
-    header(button(t("panel.indexers"), onIndexers, "quiet small"), button(t("panel.change"), onChange, "quiet small"), update, button(t("panel.logout"), onLogout, "quiet small")),
-    el("div", { class: "layout" }, el("main", {}, el("div", { class: "intro" }, title, top), message, apps), aside));
+    header(button(t("panel.indexers"), onIndexers, "quiet small"), button(t("panel.change"), onChange, "quiet small"), updating, button(t("panel.logout"), onLogout, "quiet small")),
+    el("div", { class: "layout" }, el("main", {}, el("div", { class: "intro" }, title, top), message, apps, backups), aside));
 
   const led = (s) => (s.state !== "running" ? "fail" : s.health === "unhealthy" ? "fail" : s.health === "starting" ? "busy" : "on");
   const url = (port) => `http://${location.hostname}:${port}`;
@@ -210,6 +236,18 @@ export async function panel(root, system, { onChange, onIndexers, onLogout }) {
     }
     aside.replaceChildren(rack({ services: system.services, config: system.config, disk: p.storage, states: Object.fromEntries(p.services.map((s) => [s.name, led(s)])) }),
       el("p", { class: "legend" }, t("panel.files", { path: p.stack_dir })));
+    drawBackups(p.backups);
+  }
+
+  let drawn = "";
+  function drawBackups(items) {
+    if (JSON.stringify(items) === drawn) return; // não troca o botão que a pessoa está usando
+    drawn = JSON.stringify(items);
+    backups.replaceChildren(...[el("h2", {}, t("backups.title")), el("p", { class: "hint" }, t(items.length ? "backups.intro" : "backups.empty")),
+      items.length > 0 && el("ul", { class: "apps" }, items.map((b) => el("li", {},
+        el("div", { class: "what" }, el("strong", {}, when(b)),
+          el("span", { class: "hint" }, t("backups.about", { names: b.changed.map(serviceName).join(", "), size: size(b.size) }))),
+        el("span", { class: "do" }, button(t("backups.restore"), () => askRestore(b, onJob), "quiet small")))))].filter(Boolean));
   }
 
   async function logs(name) {

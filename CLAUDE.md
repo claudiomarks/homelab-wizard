@@ -20,6 +20,7 @@ python3 tests/e2e/run.py --vpn /caminho/wg.conf --keep && python3 tests/e2e/veri
 python3 tests/e2e/run.py --clean && tests/e2e/fake-vpn.sh down
 tests/e2e/install-in-container.sh 24.04      # e 22.04, 26.04
 python3 tests/e2e/browser.py /caminho/telas --vpn /caminho/wg.conf   # página inteira em um navegador
+python3 tests/e2e/update.py                  # ao mexer em atualização, backup ou volta; --part roda só um pedaço
 python3 tests/e2e/providers.py               # ao mexer em provedores ou credenciais de VPN
 ```
 
@@ -28,6 +29,7 @@ python3 tests/e2e/providers.py               # ao mexer em provedores ou credenc
 - `install.sh`: instala Docker, copia o app para `/opt/homelab-wizard` e cria o serviço systemd (root).
 - `homelab_wizard/catalog.py`: serviços, imagens, portas, qualidades e provedores de VPN. Comece por aqui para adicionar um serviço.
 - `compose.py`: gera `compose.yaml` e `.env`. `installer.py`: etapas da instalação. `settings.py`: valida o que vem da página.
+- `backup.py`: cópia e volta dos ajustes. As etapas que param e religam os serviços ficam em `installer.py`.
 - `system.py`: discos, pastas, portas e GPU. `vpn.py`: lê o `.conf` do WireGuard.
 - `server.py`: HTTP e rotas. `auth.py`: código, senha e sessões. `state.py`: estado em `/var/lib/homelab-wizard`.
 - `apps/`: configura cada app pela API dele.
@@ -39,6 +41,8 @@ python3 tests/e2e/providers.py               # ao mexer em provedores ou credenc
 - **Discos:** nunca formatar, particionar ou apagar. O `fstab` só muda depois de um `mount` bem-sucedido e volta ao original se algo falhar.
 - **Stack dos outros:** nunca sobrescrever um compose sem a marca `# Gerado pelo homelab-wizard`. Não usar `container_name`, para não colidir com containers existentes.
 - **Etapas repetíveis:** cada `step_*` roda de novo após uma falha ou ao mudar a configuração. Procure antes de criar.
+- **Atualizar só com backup:** o único caminho que troca a versão de um serviço é `update_pull` → `backup` → `start`. Nenhuma outra etapa pode baixar uma imagem que já existe.
+- **Parar os serviços:** antes, grave o `job` no estado; se o servidor cair, `_recover()` termina ou desfaz ao ligar.
 - **Segredos:** ficam em `secrets.json` e `.env` (0600), nunca no `compose.yaml`, nos registros ou na resposta da API. Valor sensível novo entra em `Installer._sensitive()`.
 - **Senha em texto:** existe só durante a instalação e é apagada no fim.
 - **Rotas:** toda rota nova exige sessão, salvo motivo forte; um teste confere isso.
@@ -56,7 +60,11 @@ python3 tests/e2e/providers.py               # ao mexer em provedores ou credenc
 - O Deluge só aceita labels com `a-z`, `0-9` e `-`: `sonarr_anime` vira `sonarr-anime`.
 - A página do Deluge só reconecta ao daemon após reiniciar se `default_daemon` estiver definido.
 - O Seerr recusa `POST /settings/main` com campos somente leitura: envie só o que muda.
-- `docker compose pull --policy missing` baixa `latest` de novo mesmo assim. Em uma máquina com outras stacks, isso move as tags locais; `run.py --clean` as restaura.
+- `docker compose pull --policy missing` baixa `latest` de novo mesmo assim; por isso `step_pull` procura o que falta por conta própria.
+- Atualizar move as tags `latest` locais, que outras stacks da máquina podem usar. Nos testes, `run.py --clean` as restaura.
+- Voltar é apontar `latest` para a imagem antiga. Ela fica guardada com a marca `homelab-wizard-backup/<projeto>-<serviço>:<id>`.
+- O Jellyfin pode levar 40 s ou mais para desligar, porque otimiza o banco de dados. Não diminua o limite do `stop`.
+- Ao voltar, a pasta do serviço é trocada inteira: um `-wal` da versão nova ao lado do banco antigo o corromperia.
 - O Watchtower usa escopo próprio para nunca atualizar containers de outras stacks.
 - Dois gluetun com a mesma chave WireGuard derrubam um ao outro. Não rode duas stacks de teste com o mesmo `wg.conf`.
 

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Percorre a página em um navegador de verdade, da primeira pergunta ao painel.
 
-Uso: browser.py <pasta das capturas> [--vpn arquivo.conf] [--gpu]
+Uso: browser.py <pasta das capturas> [--vpn arquivo.conf] [--gpu] [--axe axe.min.js]
 O navegador roda em um container; as imagens das telas ficam na pasta indicada.
 """
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -15,15 +16,17 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 IMAGE = "hwtest-browser"
 PLAYWRIGHT = "1.56.0"
 PORT = 28200
+OLD_SONARR = "lscr.io/linuxserver/sonarr:4.0.15"
 PASSWORD = "uma senha 'dificil' $9"
 
 
 def host():
-    from run import Sandbox
+    from run import Sandbox, pull
     p = argparse.ArgumentParser()
     p.add_argument("out")
     p.add_argument("--vpn")
     p.add_argument("--gpu", action="store_true", help="escolhe a placa NVIDIA; sem isso usa o processador")
+    p.add_argument("--axe", help="axe-core, para conferir a acessibilidade de cada tela")
     a = p.parse_args()
     out = os.path.abspath(a.out)
     os.makedirs(out, exist_ok=True)
@@ -32,13 +35,18 @@ def host():
                          f"RUN pip install -q --break-system-packages playwright=={PLAYWRIGHT}\n")
     box = Sandbox("hwui", PORT)
     try:
-        env = {"CODE": box.start(), "WORK": box.work, "GPU": "1" if a.gpu else ""}
+        pull(OLD_SONARR)
+        code = box.start()
+        subprocess.run(["docker", "tag", OLD_SONARR, OLD_SONARR.split(":")[0] + ":latest"], check=True)
+        env = {"CODE": code, "WORK": box.work, "GPU": "1" if a.gpu else ""}
         if a.vpn:
             shutil.copy(a.vpn, f"{box.work}/wg.conf")
+        if a.axe:
+            shutil.copy(a.axe, f"{box.work}/axe.min.js")
         return subprocess.run(["docker", "run", "--rm", "--network", "host", "--ipc", "host", "--user",
                                f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp", *sum((["-e", f"{k}={v}"] for k, v in env.items()), []),
                                "-v", f"{HERE}:/e2e:ro", "-v", f"{out}:/out", "-v", f"{box.work}:/work:ro",
-                               IMAGE, "python3", "/e2e/browser.py"], timeout=280).returncode
+                               IMAGE, "python3", "/e2e/browser.py"], timeout=400).returncode
     finally:
         box.clean()
 
@@ -63,6 +71,17 @@ class Page:
     def shot(self, name):
         time.sleep(0.3)
         self.g.screenshot(path=f"/out/{name}.png", full_page=True)
+        # O navegador escreve na tela qualquer valor que escape de uma condição.
+        stray = self.g.evaluate("""() => { const w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT), found = [];
+            while (w.nextNode()) if (/^(0|false|null|undefined|NaN|\\[object.*)$/.test(w.currentNode.data.trim())) found.push(w.currentNode.data);
+            return found; }""")
+        if stray:
+            self.check(f"nenhum valor solto em {name}", False, stray)
+        if os.path.exists("/work/axe.min.js"):
+            with open("/work/axe.min.js") as f:
+                self.g.evaluate(f.read())  # a página não aceita scripts de fora, mas o depurador sim
+            found = self.g.evaluate("axe.run().then((r) => r.violations.map((v) => `${v.id}: ${v.nodes[0].html}`))")
+            self.check(f"acessibilidade: {name}", not found, found)
 
     def click(self, name):
         self.g.get_by_role("button", name=name, exact=True).first.click()
@@ -85,7 +104,7 @@ class Page:
         while time.time() - started < 120:
             if self.g.get_by_role("heading", level=1, name=where).count():
                 return self.check(f"instalado em {time.time() - started:.0f}s", True)
-            if self.g.get_by_text("A instalação parou").count():
+            if self.g.get_by_role("heading", level=1, name=re.compile("parou")).count():
                 break
             time.sleep(0.5)
         self.shot("falha")
@@ -114,6 +133,7 @@ def flow(p):
     g.get_by_label("Pasta de configuração", exact=True).fill(work + "/appdata")
     g.keyboard.press("Tab")
     p.shot("02-midias")
+    p.check("avisos da pasta sem repetição", g.get_by_text(work + "/data será criada").count() == 1)
     p.click("Continuar")
 
     p.title("Quais serviços")
@@ -178,6 +198,8 @@ def flow(p):
     p.click("Ir para o painel")
     panel(p)
     change(p)
+    update(p)
+    failed(p)
 
 
 def panel(p):
@@ -226,6 +248,63 @@ def change(p):
     p.check("Sonarr Animes no painel", g.locator(".apps li", has_text="Sonarr Animes").count() == 1)
     g.set_viewport_size({"width": 1280, "height": 860})
     p.shot("13-painel-final")
+
+
+def dialog(p, button):
+    p.g.locator("dialog").get_by_role("button", name=button, exact=True).click()
+
+
+def update(p):
+    """O Sonarr instalado é de uma versão antiga (host() cuida disso): atualiza e depois volta."""
+    g = p.g
+    text = g.locator("section", has=g.get_by_role("heading", name="Backups")).inner_text()
+    p.check("sem backups ainda", text.strip().endswith("quando você atualizar os serviços."), text)
+    p.click("Atualizar serviços")
+    p.shot("14-atualizar-pergunta")
+    dialog(p, "Cancelar")
+    p.click("Atualizar serviços")
+    dialog(p, "Atualizar serviços")
+    p.title("Atualizando os serviços")
+    time.sleep(1)
+    p.shot("15-atualizando")
+    p.installed("Seu media server")
+    p.check("avisa que atualizou", g.get_by_text("Serviços atualizados.").count() == 1)
+    row = g.locator("section li", has_text="Antes de atualizar")
+    row.wait_for()
+    p.check("backup na lista", "Sonarr" in row.inner_text(), row.inner_text())
+    g.set_viewport_size({"width": 390, "height": 800})
+    p.fits("backups no celular")
+    p.shot("16-backups-celular")
+    g.set_viewport_size({"width": 1280, "height": 860})
+    p.click("Voltar para este ponto")
+    p.shot("17-voltar-pergunta")
+    dialog(p, "Voltar para este ponto")
+    p.title("Voltando à versão anterior")
+    p.installed("Seu media server")
+    p.check("avisa que voltou", g.get_by_text("tudo voltou a ser como antes").count() == 1)
+    p.shot("18-voltou")
+
+
+def failed(p):
+    """A tela de quando a versão nova não funciona, com respostas inventadas; update.py testa o caso real."""
+    g = p.g
+    steps = [{"id": n, "status": s, "note": None} for n, s in
+             (("update_pull", "done"), ("backup", "done"), ("start", "done"), ("update_check", "failed"))]
+    state = {"phase": "done", "running": False, "kind": "update", "steps": steps, "log": [],
+             "error": {"error": "update_unhealthy", "params": {"services": "sonarr radarr"}}}
+    g.route("**/api/panel/update", lambda r: r.fulfill(json={"ok": True}))
+    g.route("**/api/install?*", lambda r: r.fulfill(json=state))
+    p.click("Atualizar serviços")
+    dialog(p, "Atualizar serviços")
+    p.title("A atualização parou")
+    p.check("diz quais serviços não voltaram", g.get_by_text("Não voltaram a responder: Sonarr, Radarr.").count() == 1)
+    p.check("e os mostra em vermelho", g.locator(".unit .led.fail").count() == 2 and g.locator(".unit .led.off").count() == 0)
+    p.shot("19-atualizacao-falhou")
+    p.click("Voltar à versão anterior")
+    p.check("oferece o backup", g.locator("dialog").get_by_text("Voltar para").count() > 0)
+    dialog(p, "Cancelar")
+    p.click("Ir para o painel")
+    p.title("Seu media server")
 
 
 def inside():

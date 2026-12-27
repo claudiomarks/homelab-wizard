@@ -24,7 +24,7 @@ function login(session) {
   (byCode ? code : user).focus();
 }
 
-async function start(view) {
+async function start(view, message) {
   const session = await api("GET", "/api/session");
   if (!session.authenticated) return login(session);
   const system = await api("GET", "/api/system");
@@ -32,14 +32,13 @@ async function start(view) {
   const showPanel = () => start("panel");
   if (view === "setup") return showSetup();
   if (view === "indexers") return indexers(root, { onDone: showPanel });
-  const updating = session.running && session.phase === "done";
-  if (view === "install" || (!updating && session.running) || ["failed", "reboot", "resume"].includes(session.phase) && view !== "panel") {
+  if (view === "install" || session.running || ["failed", "reboot", "resume"].includes(session.phase) && view !== "panel") {
     const first = !session.installed;
-    return installing(root, system, { onDone: () => start(first ? "indexers" : "panel"), onChange: () => start("setup") });
+    return installing(root, system, { onDone: (text) => start(first ? "indexers" : "panel", text), onChange: () => start("setup"), onPanel: showPanel });
   }
   if (session.installed) {
     return panel(root, system, {
-      onChange: () => start("setup"), onIndexers: () => start("indexers"),
+      message, onChange: () => start("setup"), onIndexers: () => start("indexers"), onJob: () => start("install"),
       onLogout: async () => { await api("POST", "/api/logout"); start(); },
     });
   }

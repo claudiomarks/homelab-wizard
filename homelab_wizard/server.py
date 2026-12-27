@@ -11,7 +11,7 @@ import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import __version__, compose, installer, settings, system
+from . import __version__, backup, compose, installer, settings, system
 from .apps import arr
 from .catalog import DEFAULT_PORTS, QUALITIES, SERVICES, VPN_PROVIDERS, WIREGUARD_NEEDS, enabled_services
 from .errors import WizardError
@@ -154,7 +154,9 @@ class App:
         return {"services": services, "vpn": {"enabled": c["vpn"]["enabled"],
                                               "ip": self.inst.vpn_ip() if c["vpn"]["enabled"] else None},
                 "storage": system.location(c["paths"]["data"]), "stack_dir": self.opt.stack_dir,
-                "username": c["username"], "running": self.inst.running}
+                "username": c["username"], "running": self.inst.running,
+                "backups": [{k: b[k] for k in ("id", "created", "size", "changed")}
+                            for b in backup.listing(self.inst.backups)]}
 
     def _service(self, req):
         name = req.body.get("service") or req.query.get("service")
@@ -164,6 +166,8 @@ class App:
         return name
 
     def restart(self, req):
+        if self.inst.running:
+            raise WizardError("install_running", 409)
         self.inst.compose("restart", self._service(req), timeout=120)
         return {"ok": True}
 
@@ -177,6 +181,11 @@ class App:
         self.inst.start_update(self._applied())
         return {"ok": True}
 
+    def restore(self, req):
+        self._applied()
+        self.inst.start_restore(req.body.get("id"))
+        return {"ok": True}
+
     ROUTES = {
         ("GET", "/api/session"): (session, False), ("POST", "/api/login"): (login, False),
         ("POST", "/api/logout"): (logout, True), ("GET", "/api/system"): (system, True),
@@ -188,6 +197,7 @@ class App:
         ("GET", "/api/indexers"): (indexers, True), ("POST", "/api/indexers"): (add_indexers, True),
         ("GET", "/api/panel"): (panel, True), ("POST", "/api/panel/restart"): (restart, True),
         ("GET", "/api/panel/logs"): (logs, True), ("POST", "/api/panel/update"): (update, True),
+        ("POST", "/api/panel/restore"): (restore, True),
     }
 
 

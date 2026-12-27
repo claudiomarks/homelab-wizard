@@ -50,8 +50,21 @@ A configuração inclui:
 - **Animes:** sem o Sonarr Animes, eles ficam junto das séries. Com ele, escolha o servidor Sonarr Animes em "Avançado" ao pedir pelo Seerr, que não faz essa separação sozinho.
 - **Pastas:** downloads e bibliotecas ficam sob a mesma raiz, montada como `/data` em todos os containers. Por isso os arquivos entram na biblioteca por hardlink, sem ocupar espaço em dobro.
 - **Discos:** a ferramenta monta discos já formatados e os registra em `/etc/fstab`, com cópia de segurança do arquivo. Ela nunca formata nem apaga.
+- **Atualizar:** o botão "Atualizar serviços" baixa as versões novas, para os serviços, faz um backup e só então atualiza. Se algo quebrar, "Voltar para este ponto" devolve as versões, os ajustes e as opções daquele momento. Ver [Backups](#backups).
 - **Stack:** os arquivos ficam em `/opt/stacks/media-server`. Se já existir uma stack ali que não foi criada por ela, a instalação para sem alterar nada.
 - **Repetição:** se uma etapa falhar, o botão "Tentar de novo" refaz as etapas sem perder o que já está pronto.
+
+## Backups
+
+Antes de cada atualização, a ferramenta guarda em `/var/lib/homelab-wizard/backups` os bancos de dados e ajustes de cada serviço e a configuração do painel. As versões antigas dos serviços ficam guardadas no próprio Docker. Ficam os 2 backups mais recentes.
+
+- **O que não entra:** filmes, séries, músicas e downloads. Cache, capas e registros também ficam de fora, mas continuam no lugar quando você volta.
+- **O que se perde ao voltar:** o que mudou nos serviços depois do backup, como títulos adicionados e episódios marcados como vistos.
+- **Quanto demora:** os serviços ficam parados durante a cópia, de alguns segundos a um ou dois minutos. O mais lento costuma ser o Jellyfin, que organiza o banco de dados antes de desligar. Sem versão nova, nada para.
+- **Se faltar energia no meio:** ao ligar, a ferramenta termina ou desfaz a operação sozinha.
+- **Watchtower:** ele atualiza por conta própria, sem backup. Ao voltar para um backup, ele é desligado, para não trazer a versão com problema de volta.
+
+Os backups ficam no mesmo servidor: protegem de uma atualização ruim, não de um disco com defeito. Eles contêm senhas e chaves, e só o root consegue lê-los.
 
 ## Segurança
 
@@ -84,6 +97,7 @@ tests/e2e/fake-vpn.sh up /tmp/wg.conf            # servidor WireGuard descartáv
 python3 tests/e2e/run.py --vpn /tmp/wg.conf --keep   # instalação real, em projeto Docker separado
 python3 tests/e2e/verify.py                      # confere cada serviço por dentro
 python3 tests/e2e/browser.py /tmp/telas          # percorre a página em um navegador e guarda as telas
+python3 tests/e2e/update.py                      # atualiza versões antigas reais, volta, quebra e derruba
 python3 tests/e2e/providers.py                   # o gluetun aceita o que geramos para cada provedor?
 python3 tests/e2e/run.py --clean && tests/e2e/fake-vpn.sh down
 ```

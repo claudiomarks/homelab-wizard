@@ -1,6 +1,7 @@
 """Executa a instalação em etapas que podem ser repetidas sem estragar o que já está pronto."""
 
 import collections
+import http.client
 import json
 import os
 import re
@@ -12,16 +13,21 @@ import time
 import traceback
 import urllib.request
 
-from . import compose, settings, system
+from . import backup, compose, settings, system
 from .apps import arr, bazarr, deluge, jellyfin, seerr
 from .auth import hash_secret
-from .catalog import (GLUETUN_IMAGE, LIBRARY, SERVICES, TORRENT_DIRS, enabled_services, internal_host)
+from .catalog import (GLUETUN_IMAGE, LIBRARY, SERVICES, TORRENT_DIRS, behind_vpn, enabled_services,
+                      internal_host)
 from .errors import WizardError
 from .state import write_private
 
 NVIDIA_KEYRING = "/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg"
 NVIDIA_LIST = "/etc/apt/sources.list.d/nvidia-container-toolkit.list"
 NVIDIA_REPO = "https://nvidia.github.io/libnvidia-container"
+BACKUP_IMAGES = "homelab-wizard-backup"
+CHECK_SECONDS = 180
+# O Jellyfin otimiza o banco de dados ao desligar; matá-lo no meio estragaria a cópia limpa.
+STOP = ["--timeout", "120"]
 APT_ENV = {**os.environ, "DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "a"}
 
 
@@ -40,12 +46,15 @@ class Installer:
         self.log_lines = collections.deque(maxlen=2000)
         self.log_seq = 0
         self.error = None
+        self.restoring = None
         if store.phase == "installing":
             # O serviço caiu no meio (reinício, por exemplo): o usuário continua de onde parou.
             store.set_phase("failed")
             self.error = {"error": "interrupted", "params": {}}
         elif store.phase == "reboot" and store.get("boot_id") != boot_id():
             store.set_phase("resume")
+        elif store.get("job"):
+            self._recover(store.get("job"))
 
     # ------------------------------------------------------------ utilidades
 
@@ -115,6 +124,41 @@ class Installer:
         return compose.build(config, self.opt.project, self.store.secret("vpn_env") or {},
                              self.store.secret("api_keys"))
 
+    @property
+    def backups(self):
+        return os.path.join(self.store.dir, "backups")
+
+    def running_images(self):
+        """{serviço: {ref, id, digest}} das imagens que os containers usam agora."""
+        ids = self.compose("ps", "-aq").stdout.split()
+        if not ids:
+            return {}
+        fmt = '{{index .Config.Labels "com.docker.compose.service"}} {{.Config.Image}} {{.Image}}'
+        out = {}
+        for line in system.run(["docker", "inspect", "--format", fmt, *ids]).stdout.splitlines():
+            service, ref, image = line.split()
+            digests = system.run(["docker", "image", "inspect", image, "--format", "{{join .RepoDigests \" \"}}"],
+                                 check=False).stdout.split()
+            repo = ref.rsplit(":", 1)[0]
+            out[service] = {"ref": ref, "id": image, "digest": next((d for d in digests if d.startswith(repo + "@")), None)}
+        return out
+
+    def crashing(self):
+        """Serviços cujo container cai logo depois de ligar."""
+        ids = self.compose("ps", "-aq").stdout.split()
+        fmt = '{{index .Config.Labels "com.docker.compose.service"}} {{.RestartCount}}'
+        lines = system.run(["docker", "inspect", "--format", fmt, *ids]).stdout.splitlines() if ids else []
+        return {line.split()[0] for line in lines if int(line.split()[1]) >= 3}
+
+    def use_images(self, images):
+        """Faz cada nome (`...:latest`) apontar de novo para a imagem indicada."""
+        for i in images.values():
+            if image_id(i["ref"]) != i["id"]:
+                system.run(["docker", "tag", i["id"], i["ref"]])
+
+    def backup_tag(self, service, backup_id):
+        return f"{BACKUP_IMAGES}/{self.opt.project}-{service}:{backup_id}"
+
     def containers(self):
         out = self.compose("ps", "-a", "--format", "json").stdout.strip()
         if out.startswith("["):
@@ -152,7 +196,28 @@ class Installer:
         with self.lock:
             if self.running:
                 raise WizardError("install_running", 409)
-            self._launch("update", ["update_pull", "start"], config)
+            self._launch("update", ["update_pull", "backup", "start", "update_check"], config)
+
+    def start_restore(self, backup_id):
+        found = backup.load(self.backups, backup_id)
+        config = found["config"]
+        # Ligado, o Watchtower traria de volta a versão que a pessoa acabou de desfazer.
+        config["services"]["watchtower"] = False
+        with self.lock:
+            if self.running:
+                raise WizardError("install_running", 409)
+            self.restoring = found
+            self._launch("restore", ["restore", "start", "update_check"], config)
+
+    def _recover(self, job):
+        """O servidor desligou com os serviços parados: termina ou desfaz o que estava em andamento."""
+        if job["kind"] == "restore":
+            return self.start_restore(job["id"])
+        self._launch("update", ["recover", "start", "update_check"], self.store.applied)
+
+    def _job(self, job):
+        """Registra em disco que os serviços estão parados por nossa causa; None encerra."""
+        self.store.set_phase(self.store.phase, job=job)
 
     def _launch(self, kind, steps, config):
         self.kind = kind
@@ -265,23 +330,98 @@ class Installer:
         self.log(self.opt.stack_dir + "/compose.yaml")
 
     def step_pull(self, config):
-        self.stream(self.compose_cmd("pull", "--policy", "missing"), timeout=3600)
+        # Mudar uma opção no painel não pode atualizar um serviço, porque aqui não há backup. Por isso
+        # o que já roda fica na mesma imagem, mesmo que uma atualização interrompida (ou outra stack)
+        # tenha baixado uma mais nova, e só é baixado o que falta; `pull --policy missing` baixaria
+        # `latest` de novo.
+        self.use_images(self.running_images())
+        missing = [n for n, s in self.build(config)[0]["services"].items() if not image_id(s["image"])]
+        if missing:
+            self.stream(self.compose_cmd("pull", *missing), timeout=3600)
 
     def step_update_pull(self, config):
-        self.stream(self.compose_cmd("pull"), timeout=3600)
+        images = self.running_images()
+        try:
+            self.stream(self.compose_cmd("pull"), timeout=3600)
+        except WizardError:
+            self.use_images(images)
+            raise
+
+    def step_backup(self, config):
+        images = self.running_images()
+        changed = [n for n, i in images.items() if image_id(i["ref"]) != i["id"]]
+        if not changed:
+            return "up_to_date"
+        appdata = config["paths"]["appdata"]
+        names = [n for n in enabled_services(config) if os.path.isdir(os.path.join(appdata, n))]
+        try:
+            backup.require_space(self.store.dir, backup.measure(appdata, names))
+            self._job({"kind": "update", "saved": False, "images": images})
+            # Parados, os bancos de dados ficam completos no disco.
+            self.stream(self.compose_cmd("stop", *STOP), timeout=300)
+            saved = backup.save(self.backups, appdata, names, {
+                "config": config, "vpn_env": self.store.secret("vpn_env"), "images": images, "changed": changed})
+            for service, i in images.items():
+                system.run(["docker", "tag", i["id"], self.backup_tag(service, saved)])
+        except Exception:
+            self.use_images(images)
+            self._undo()
+            raise
+        self._job({"kind": "update", "saved": True, "images": images})
+        self.log(f"backup {saved}")
+        for old in backup.prune(self.backups):
+            self.forget_images(old)
+
+    def forget_images(self, backup_id):
+        listed = system.run(["docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}",
+                             "--filter", f"reference={BACKUP_IMAGES}/{self.opt.project}-*:{backup_id}"], check=False)
+        for tag in listed.stdout.split():
+            system.run(["docker", "rmi", tag], check=False, timeout=120)
+
+    def step_recover(self, config):
+        job = self.store.get("job")
+        if not job["saved"]:
+            self.use_images(job["images"])
+
+    def step_restore(self, config):
+        found = self.restoring
+        backup.require_space(config["paths"]["appdata"], found["raw"])
+        for service, i in found["images"].items():
+            if not image_id(i["id"]):  # alguém limpou as imagens antigas; o registro costuma ter
+                if not i["digest"]:
+                    raise WizardError("backup_image_missing", 502, service=service)
+                self.stream(["docker", "pull", "-q", i["digest"]], timeout=1800)
+        undone = {i["id"] for i in self.running_images().values()}
+        self._job({"kind": "restore", "id": found["id"]})
+        self.stream(self.compose_cmd("down", "--remove-orphans", *STOP), timeout=300)
+        try:
+            backup.restore(self.backups, config["paths"]["appdata"], found["id"])
+        except WizardError:
+            self._undo()
+            raise
+        self.use_images(found["images"])
+        drop_unnamed(undone)
+        self.store.set_secret("vpn_env", found["vpn_env"])
+        self.store.set_config(config)
+        self.store.set_phase("done", applied=config)
+        compose.write(self.opt.stack_dir, *self.build(config))
 
     def step_vpn(self, config):
         self.release_ports(config)
         self.stream(self.compose_cmd("up", "-d", "gluetun"), timeout=120)
         status = wait_healthy(lambda: self.compose("ps", "-aq", "gluetun").stdout.strip(), 90)
         if status != "healthy":
-            log = self.compose("logs", "--no-color", "--no-log-prefix", "--tail", "30", "gluetun").stdout
-            self.log(log)
+            error = self.vpn_problem(status)
             self.compose("stop", "gluetun")  # não fica tentando em segundo plano
-            raise vpn_error(status, log)
+            raise error
         inside = self.vpn_ip()
         self.log(f"VPN: {inside}")
         return "vpn_same_ip" if inside and inside == public_ip() else None
+
+    def vpn_problem(self, status):
+        log = self.compose("logs", "--no-color", "--no-log-prefix", "--tail", "30", "gluetun").stdout
+        self.log(log)
+        return vpn_error(status, log)
 
     def vpn_ip(self):
         try:
@@ -291,7 +431,47 @@ class Installer:
 
     def step_start(self, config):
         self.release_ports(config)
-        self.stream(self.compose_cmd("up", "-d", "--remove-orphans"), timeout=600)
+        self._up(config)
+
+    def _up(self, config):
+        try:
+            self.stream(self.compose_cmd("up", "-d", "--remove-orphans"), timeout=600)
+        except WizardError:
+            if not config["vpn"]["enabled"]:
+                raise
+            # Sem VPN o Compose desiste de tudo. O que não depende dela pode funcionar, e o resto pode
+            # ficar ligado: o gluetun bloqueia a internet deles até a VPN voltar.
+            for inside in (False, True):
+                names = [n for n in enabled_services(config) if behind_vpn(config, n) == inside]
+                system.run(self.compose_cmd("up", "-d", "--no-deps", *names), check=False, timeout=300)
+            status = wait_healthy(lambda: self.compose("ps", "-aq", "gluetun").stdout.strip(), 1)
+            if status == "healthy":
+                raise
+            raise self.vpn_problem(status)
+        finally:
+            if self.store.get("job"):
+                self._job(None)
+
+    def _undo(self):
+        """Religa a stack como estava; quem chama mostra o erro que causou a parada."""
+        try:
+            self._up(self.store.applied)
+        except WizardError:
+            pass  # já está nos registros
+
+    def step_update_check(self, config):
+        """Cada serviço precisa voltar a responder; converter o banco de dados pode levar minutos."""
+        waiting = {n: config["ports"][n] for n in enabled_services(config) if n in config["ports"]}
+        deadline = time.monotonic() + CHECK_SECONDS
+        while waiting and time.monotonic() < deadline:
+            waiting = {n: p for n, p in waiting.items() if not answers(p)}
+            if waiting and set(waiting) <= self.crashing():
+                break  # esperar mais não adianta
+            time.sleep(1 if waiting else 0)
+        stopped = {c["Service"] for c in self.containers() if c["State"] != "running"}
+        silent = [n for n in enabled_services(config) + ["gluetun"] if n in waiting or n in stopped]
+        if silent:
+            raise WizardError("update_unhealthy", 502, services=" ".join(silent))
 
     def step_deluge(self, config):
         deluge.configure(config["ports"]["deluge"], self.store.secret("app_password"),
@@ -332,6 +512,31 @@ class Installer:
 
 
 # ---------------------------------------------------------------- funções soltas
+
+def image_id(ref):
+    """Id local da imagem, ou None se ela não está neste servidor."""
+    return system.run(["docker", "image", "inspect", ref, "--format", "{{.Id}}"], check=False).stdout.strip() or None
+
+
+def drop_unnamed(images):
+    """Apaga as que ficaram sem nome nenhum. Sem --force, o Docker mantém as que algum container usa."""
+    for image in images:
+        names = system.run(["docker", "image", "inspect", image, "--format", "{{len .RepoTags}}"], check=False)
+        if names.stdout.strip() == "0":
+            system.run(["docker", "rmi", image], check=False, timeout=120)
+
+
+def answers(port):
+    """O serviço atende? Um 5xx é ele dizendo que ainda está iniciando."""
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        c.request("GET", "/")
+        return c.getresponse().status < 500
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        c.close()
+
 
 def boot_id():
     with open("/proc/sys/kernel/random/boot_id") as f:

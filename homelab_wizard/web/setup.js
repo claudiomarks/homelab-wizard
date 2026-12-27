@@ -109,17 +109,22 @@ export function setup(root, system, { onInstall, onCancel }) {
     const list = el("div", { class: "choices" });
     const others = el("div", { class: "stack" });
 
+    let latest = 0;
     async function check() {
+      const mine = ++latest;
       facts.replaceChildren();
       if (!path.value) return;
       config.paths.data = path.value.trim();
       try {
-        storage = await api("POST", "/api/storage", config.paths);
+        const answer = await api("POST", "/api/storage", config.paths);
+        if (mine !== latest) return; // a pasta mudou de novo enquanto o servidor respondia
+        storage = answer;
         const d = storage.data;
         facts.append(note(d.free > 20e9 ? "good" : "", t(d.exists ? "media.exists" : "media.will_create", { path: d.path, size: size(d.free) })));
         if (d.system_disk) facts.append(note("", t("media.system_disk")));
         if (!d.hardlinks) facts.append(note("", t("media.no_hardlinks", { fs: d.fstype })));
       } catch (e) {
+        if (mine !== latest) return;
         storage = null;
         facts.append(note("bad", explain(e)));
       }

@@ -6,6 +6,7 @@ import os
 import pathlib
 import re
 import subprocess
+import tarfile
 import tempfile
 import threading
 import types
@@ -14,7 +15,7 @@ from unittest import mock
 
 import yaml
 
-from homelab_wizard import compose, installer, server, settings, system, vpn
+from homelab_wizard import backup, compose, installer, server, settings, system, vpn
 from homelab_wizard.apps import arr
 from homelab_wizard.auth import Auth, hash_secret, new_setup_code, normalize_code
 from homelab_wizard.catalog import QUALITIES, WIREGUARD_NEEDS
@@ -313,6 +314,203 @@ class InstallerTest(Case):
             self.assertEqual(self.make(d)[0].phase, "failed")
 
 
+class BackupTest(Case):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root, self.appdata = tmp.name + "/backups", pathlib.Path(tmp.name, "appdata")
+        self.put("sonarr/sonarr.db", "antes")
+        self.put("sonarr/logs/sonarr.txt", "x" * 5000)
+        self.put("sonarr/logs.db", "fica")
+        self.put("jellyfin/data/data/jellyfin.db", "antes")
+        self.put("jellyfin/data/metadata/capa.jpg", "x" * 5000)
+        p = mock.patch.object(backup, "MARGIN", 0)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def put(self, path, text):
+        f = self.appdata / path
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+
+    def files(self):
+        return {str(f.relative_to(self.appdata)): f.read_text()[:9] for f in self.appdata.rglob("*") if f.is_file()}
+
+    def save(self, stamp="20260101-000000"):
+        with mock.patch.object(backup.time, "strftime", return_value=stamp):
+            return backup.save(self.root, str(self.appdata), ["sonarr", "jellyfin"], {"changed": ["sonarr"]})
+
+    def test_what_goes_in(self):
+        with tarfile.open(f"{self.root}/{self.save()}/appdata.tar.gz") as tar:
+            names = {m.name for m in tar if m.isfile()}
+        self.assertEqual(names, {"sonarr/sonarr.db", "sonarr/logs.db", "jellyfin/data/data/jellyfin.db"})
+        self.assertEqual(backup.measure(str(self.appdata), ["sonarr", "jellyfin"]), 14)
+        self.assertEqual([oct(p.stat().st_mode & 0o777) for p in sorted(pathlib.Path(self.root).rglob("*"))],
+                         ["0o700", "0o600", "0o600"])
+
+    def test_restore(self):
+        saved = self.save()
+        self.put("sonarr/sonarr.db", "depois")
+        self.put("sonarr/sonarr.db-wal", "da versão nova")  # sobra que corromperia o banco antigo
+        self.put("sonarr/logs/novo.txt", "registro")
+        self.put("radarr/radarr.db", "outro serviço")
+        for _ in range(2):  # repetir depois de uma interrupção dá no mesmo
+            backup.restore(self.root, str(self.appdata), saved)
+            files = self.files()
+            self.assertEqual(files["sonarr/sonarr.db"], "antes")
+            self.assertNotIn("sonarr/sonarr.db-wal", files)
+            self.assertTrue({"sonarr/logs/novo.txt", "jellyfin/data/metadata/capa.jpg", "radarr/radarr.db"} <= set(files))
+            self.assertFalse((self.appdata / backup.STAGE).exists())
+
+    def test_damaged_archive_changes_nothing(self):
+        saved = self.save()
+        archive = pathlib.Path(self.root, saved, "appdata.tar.gz")
+        archive.write_bytes(archive.read_bytes()[:60])
+        self.put("sonarr/sonarr.db", "depois")
+        before = self.files()
+        self.fails("command_failed", backup.restore, self.root, str(self.appdata), saved)
+        self.assertEqual(self.files(), before)
+
+    def test_only_complete_and_recent_ones_stay(self):
+        ids = [self.save(f"2026010{n}-000000") for n in (1, 2, 3)]
+        os.mkdir(self.root + "/20260109-000000.partial")
+        self.assertEqual([b["id"] for b in backup.listing(self.root)], ids[::-1])
+        self.assertEqual(backup.prune(self.root), ids[:1])
+        self.save("20260104-000000")
+        self.assertEqual(sorted(os.listdir(self.root)), [*ids[1:], "20260104-000000"])
+
+    def test_refusals(self):
+        for bad in ("../../etc", "20260101-000000/..", None, "20250101-000000"):
+            self.fails("backup_unknown", backup.load, self.root, bad)
+        self.fails("backup_no_space", backup.require_space, str(self.appdata), 10**18)
+
+
+class UpdateTest(Case):
+    """Etapas da atualização com um Docker de mentira: {nome da imagem: id}."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.opt = types.SimpleNamespace(stack_dir=tmp.name + "/stack", project="p", port=7575)
+        self.store = Store(tmp.name + "/state")
+        appdata = pathlib.Path(tmp.name, "appdata")
+        (appdata / "sonarr").mkdir(parents=True)
+        (appdata / "sonarr/sonarr.db").write_text("antes")
+        self.db = appdata / "sonarr/sonarr.db"
+        self.store.set_phase("done", applied=config(paths={"appdata": str(appdata)}))
+        self.local = {"sonarr:latest": "velha"}
+        self.running, self.commands = {"sonarr": "velha"}, []
+        for p in (mock.patch.object(installer, "image_id", lambda ref: self.local.get(ref, ref if ref in ("velha", "nova") else None)),
+                  mock.patch.object(backup, "MARGIN", 0)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def make(self):
+        inst = installer.Installer.__new__(installer.Installer)
+        real_run = system.run
+
+        def stream(cmd, **kw):
+            verb = next((c for c in cmd if c in ("pull", "stop", "up", "down")), cmd[1])
+            self.commands.append(verb)
+            if verb == "pull":
+                self.local["sonarr:latest"] = "nova"
+            if verb == "up":
+                self.running["sonarr"] = self.local["sonarr:latest"]
+
+        def run(cmd, **kw):
+            if cmd[0] != "docker":
+                return real_run(cmd, **kw)
+            out = ""
+            if cmd[1] == "tag":
+                self.local[cmd[3]] = cmd[2]
+            if cmd[1] == "rmi":
+                self.commands.append("rmi " + cmd[2])
+            if cmd[-1] == "{{len .RepoTags}}":
+                out = str(list(self.local.values()).count(cmd[3]))
+            return types.SimpleNamespace(stdout=out, stderr="", returncode=0)
+        for p in (mock.patch.object(system, "run", run), mock.patch.object(installer, "answers", lambda port: True)):
+            p.start()
+            self.addCleanup(p.stop)
+        inst.stream, inst.held_ports, inst.containers = stream, dict, list
+        inst.running_images = lambda: {"sonarr": {"ref": "sonarr:latest", "id": self.running["sonarr"], "digest": None}}
+        inst.__init__(self.store, self.opt)
+        return inst
+
+    def wait(self, inst):
+        inst.thread.join(10)
+        return inst.error and inst.error["error"]
+
+    def test_backup_comes_before_the_new_version(self):
+        inst = self.make()
+        inst.start_update(self.store.applied)
+        self.assertIsNone(self.wait(inst))
+        self.assertEqual((self.commands, self.running["sonarr"]), (["pull", "stop", "up"], "nova"))
+        saved, = backup.listing(inst.backups)
+        self.assertEqual((saved["changed"], saved["images"]["sonarr"]["id"]), (["sonarr"], "velha"))
+        self.assertIsNone(self.store.get("job"))
+
+        self.db.write_text("depois")
+        self.store.set_phase("done", applied=merge(self.store.applied, {"services": {"watchtower": True}}))
+        inst.start_restore(saved["id"])
+        self.assertIsNone(self.wait(inst))
+        self.assertEqual((self.db.read_text(), self.running["sonarr"]), ("antes", "velha"))
+        self.assertFalse(self.store.applied["services"]["watchtower"])
+        self.assertIn("rmi nova", self.commands)  # a versão desfeita não fica ocupando disco
+
+        self.commands.clear()
+        self.local["outra-stack:latest"] = "nova"
+        with mock.patch.object(backup.time, "strftime", return_value="20990101-000000"):
+            inst.start_update(self.store.applied)
+            self.assertIsNone(self.wait(inst))
+        inst.start_restore("20990101-000000")
+        self.assertIsNone(self.wait(inst))
+        self.assertNotIn("rmi nova", self.commands)  # tem outro nome: pode ser de outra pessoa
+
+    def test_nothing_new_stops_nothing(self):
+        inst = self.make()
+        inst.stream, real = lambda cmd, **kw: None if "pull" in cmd else real(cmd, **kw), inst.stream
+        inst.start_update(self.store.applied)
+        self.assertIsNone(self.wait(inst))
+        self.assertEqual((self.commands, backup.listing(inst.backups)), (["up"], []))
+
+    def test_failed_backup_cancels_the_update(self):
+        inst = self.make()
+        with mock.patch.object(backup, "save", side_effect=OSError("disco com defeito")):
+            inst.start_update(self.store.applied)
+            self.assertEqual(self.wait(inst), "unexpected")
+        self.assertEqual((self.commands, self.running["sonarr"]), (["pull", "stop", "up"], "velha"))
+        self.assertIsNone(self.store.get("job"))
+
+        with mock.patch.object(backup, "require_space", side_effect=WizardError("backup_no_space")):
+            inst.start_update(self.store.applied)
+            self.assertEqual(self.wait(inst), "backup_no_space")
+        self.assertEqual(self.local["sonarr:latest"], "velha")
+
+    def test_power_loss(self):
+        images = {"sonarr": {"ref": "sonarr:latest", "id": "velha", "digest": None}}
+        for saved, expected in ((False, "velha"), (True, "nova")):
+            self.local["sonarr:latest"] = "nova"
+            self.store.set_phase("done", job={"kind": "update", "saved": saved, "images": images})
+            inst = self.make()
+            self.assertIsNone(self.wait(inst))
+            self.assertEqual(self.running["sonarr"], expected)
+            self.assertIsNone(self.store.get("job"))
+
+    def test_changing_an_option_does_not_update(self):
+        inst = self.make()
+        self.local["sonarr:latest"] = "nova"  # uma atualização caiu depois de baixar
+        with mock.patch.object(inst, "stream"):
+            inst.step_pull(self.store.applied)
+        self.assertEqual(self.local["sonarr:latest"], "velha")
+        with mock.patch.object(installer, "image_id", lambda ref: None if "radarr" in ref else "x"), \
+                mock.patch.object(inst, "stream") as stream:
+            inst.step_pull(self.store.applied)
+            self.assertEqual(stream.call_args[0][0][-2:], ["pull", "radarr"])
+        with mock.patch.object(installer, "image_id", lambda ref: "x"), mock.patch.object(inst, "stream") as stream:
+            inst.step_pull(self.store.applied)
+            stream.assert_not_called()
+
+
 class HttpTest(Case):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -386,7 +584,8 @@ class TextsTest(Case):
                                                                            "port_busy", "port_repeated"}
         self.assertEqual([c for c in codes if "error." + c not in texts], [])
         script = "".join(f.read_text() for f in (root / "web").glob("*.js"))
-        self.assertEqual([k for k in set(re.findall(r'\bt\("([^"$]+)"', script)) | {"quality." + q + s for q in QUALITIES for s in ("", "_hint")} if k not in texts], [])
+        self.assertEqual([k for k in set(re.findall(r'\bt\("([^"$]+)"', script)) | {"quality." + q + s for q in QUALITIES for s in ("", "_hint")} | {
+            f"{kind}.{k}" for kind in ("update", "restore") for k in ("title", "intro", "done", "failed")} if k not in texts], [])
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
 from homelab_wizard.catalog import GLUETUN_IMAGE, SERVICES  # noqa: E402
+from homelab_wizard.installer import BACKUP_IMAGES  # noqa: E402
 
 USER, PASSWORD = "teste", "uma senha 'dificil' $9"
 
@@ -50,10 +51,22 @@ def restore_tags(before):
     """O Compose sempre rebaixa tags `latest`. Devolve as que outra stack daqui já usava."""
     for name, old in before.items():
         new = image_ids([name]).get(name)
-        if new != old:
+        if not image_ids([old]):  # voltar a um backup apaga a versão desfeita; o próximo teste baixa de novo
+            subprocess.run(["docker", "rmi", name], capture_output=True)
+        elif new != old:
             subprocess.run(["docker", "tag", old, name], check=True)
             if new:
                 subprocess.run(["docker", "rmi", new], capture_output=True)  # a que o teste baixou
+
+
+def pull(ref):
+    """Baixa só o que falta; o registro às vezes recusa por excesso de pedidos."""
+    for wait in (0, 3, 10):
+        time.sleep(wait)
+        if not subprocess.run(["docker", "image", "inspect", ref], capture_output=True).returncode:
+            return
+        subprocess.run(["docker", "pull", "-q", ref], stdout=subprocess.DEVNULL)
+    raise SystemExit(f"não consegui baixar {ref}")
 
 
 class Sandbox:
@@ -66,9 +79,13 @@ class Sandbox:
         self.server = None
 
     def clean(self):
-        if self.server:
-            self.server.terminate()
+        self.stop()
         subprocess.run(["docker", "compose", "-p", self.project, "down", "-v", "--remove-orphans"], capture_output=True)
+        # Marcas que os backups põem nas imagens; o `rmi` só apaga a imagem se ninguém mais a usa.
+        tags = subprocess.run(["docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}", "--filter",
+                               f"reference={BACKUP_IMAGES}/{self.project}-*"], capture_output=True, text=True).stdout
+        for tag in tags.split():
+            subprocess.run(["docker", "rmi", tag], capture_output=True)
         if os.path.exists(self.snapshot):
             with open(self.snapshot) as f:
                 restore_tags(json.load(f))
@@ -77,6 +94,12 @@ class Sandbox:
             subprocess.run(["docker", "run", "--rm", "-v", f"{self.work}:/w", "alpine:3.22", "sh", "-c",
                             "rm -rf /w/* /w/.[!.]*"], check=True)
             shutil.rmtree(self.work)
+
+    def stop(self, kill=False):
+        if self.server:
+            self.server.kill() if kill else self.server.terminate()
+            self.server.wait()
+            self.server = None
 
     def start(self):
         """Sobe o assistente do zero e devolve o código de instalação."""
@@ -87,17 +110,21 @@ class Sandbox:
         wizard = [sys.executable, "-m", "homelab_wizard"]
         state = ["--state-dir", f"{self.work}/state"]
         code = subprocess.run([*wizard, "code", *state], cwd=ROOT, check=True, capture_output=True, text=True).stdout.strip()
+        self.serve()
+        return code
+
+    def serve(self, env=None):
         self.server = subprocess.Popen(
-            [*wizard, "serve", *state, "--stack-dir", f"{self.work}/stack", "--project", self.project, "--port",
+            [sys.executable, "-m", "homelab_wizard", "serve", "--state-dir", f"{self.work}/state", "--stack-dir", f"{self.work}/stack", "--project", self.project, "--port",
              str(self.port), "--host", "127.0.0.1", "--uid", str(os.getuid()), "--gid", str(os.getgid())],
-            cwd=ROOT, start_new_session=True, stdout=subprocess.DEVNULL, stderr=open(f"{self.work}/server.log", "w"))
+            cwd=ROOT, env=env, start_new_session=True, stdout=subprocess.DEVNULL,
+            stderr=open(f"{self.work}/server.log", "a"))
         for _ in range(50):
             try:
                 Api(self.port)("GET", "/api/session")
                 break
             except OSError:
                 time.sleep(0.1)
-        return code
 
 
 def main():
