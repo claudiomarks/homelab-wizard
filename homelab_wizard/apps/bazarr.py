@@ -26,10 +26,20 @@ def read_key(appdata, timeout=120):
     raise WizardError("app_timeout", 502, app="bazarr")
 
 
-def configure(port, appdata, username, password, language, sonarr_key, radarr_key):
-    key = read_key(appdata)
-    api = Client("bazarr", port, "/api", {"X-API-KEY": key})
+def _connect(port, appdata):
+    api = Client("bazarr", port, "/api", {"X-API-KEY": read_key(appdata)})
     api.wait("/system/status")
+    return api
+
+
+def password_change(port, appdata, username, new):
+    """Confere que o Bazarr responde e devolve a função que troca a senha dele."""
+    api = _connect(port, appdata)
+    return lambda: api.post("/system/settings", form=[("settings-auth-username", username), ("settings-auth-password", new)])
+
+
+def configure(port, appdata, username, password, language, sonarr_key, radarr_key):
+    api = _connect(port, appdata)
     form = [("settings-general-use_sonarr", "true"), ("settings-sonarr-ip", "sonarr"),
             ("settings-sonarr-port", "8989"), ("settings-sonarr-apikey", sonarr_key),
             ("settings-general-use_radarr", "true"), ("settings-radarr-ip", "radarr"),

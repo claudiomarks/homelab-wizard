@@ -147,9 +147,15 @@ class Store:
             return copy.deepcopy(self._secrets.get(key, default))
 
     def set_secret(self, key, value):
+        self.set_secrets(**{key: value})
+
+    def set_secrets(self, **values):
+        """Grava todos de uma vez ou, se o disco falhar, nenhum. None apaga."""
         with self.lock:
-            if value is None:
-                self._secrets.pop(key, None)
-            else:
-                self._secrets[key] = value
-            self._write_secrets()
+            before = self._secrets
+            self._secrets = {k: v for k, v in {**before, **values}.items() if v is not None}
+            try:
+                self._write_secrets()
+            except BaseException:
+                self._secrets = before
+                raise

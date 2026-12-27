@@ -21,8 +21,9 @@ from unittest import mock
 import yaml
 
 from homelab_wizard import __main__, alerts, backup, compose, installer, server, settings, state, system, vpn
-from homelab_wizard.apps import arr, audio_rules, jellyfin, seerr
-from homelab_wizard.auth import Auth, hash_secret, new_setup_code, normalize_code
+from homelab_wizard.apps import arr, audio_rules, bazarr, deluge, jellyfin, seerr
+from homelab_wizard.apps.http import Client
+from homelab_wizard.auth import Auth, check_secret, hash_secret, new_setup_code, normalize_code
 from homelab_wizard.catalog import AUDIO, QUALITIES, SERVICES, WIREGUARD_NEEDS, libraries, profile_name
 from homelab_wizard.errors import WizardError
 from homelab_wizard.state import DEFAULT_CONFIG, Store, merge
@@ -581,10 +582,9 @@ class InstallerTest(Case):
     def test_secrets_never_reach_the_log(self):
         with tempfile.TemporaryDirectory() as d:
             store, inst = self.make(d)
-            store.set_secret("app_password", "segredo-da-ana")
-            store.set_secret("vpn_env", {"WIREGUARD_PRIVATE_KEY": KEY})
-            inst.log(f"erro segredo-da-ana {KEY} {store.secret('api_keys')['sonarr']}")
-            self.assertEqual(inst.snapshot()["log"][0][1], "erro ******** ******** ********")
+            store.set_secrets(app_password="segredo-da-ana", old_passwords=["segredo-antigo"], vpn_env={"WIREGUARD_PRIVATE_KEY": KEY})
+            inst.log(f"erro segredo-da-ana segredo-antigo {KEY} {store.secret('api_keys')['sonarr']}")
+            self.assertEqual(inst.snapshot()["log"][0][1], "erro ******** ******** ******** ********")
 
     def test_failure_is_reported_and_retry_starts_over(self):
         with tempfile.TemporaryDirectory() as d:
@@ -599,9 +599,17 @@ class InstallerTest(Case):
             with mock.patch.multiple(inst, **{n: mock.Mock(return_value=None) for n in names}):
                 inst.start()
                 inst.thread.join(5)
-            self.assertEqual(store.phase, "done")
-            self.assertIsNone(store.secret("app_password"))
-            self.assertIsNotNone(store.applied)
+                self.assertEqual(store.phase, "done")
+                self.assertIsNone(store.secret("app_password"))
+                self.assertIsNotNone(store.applied)
+                # Só a senha diferente muda o hash: é por ele que um backup diz se a senha era outra.
+                hashes = [store.secret("password_hash")]
+                for password in ("uma senha longa", "outra senha longa"):
+                    store.set_secret("app_password", password)
+                    inst.start()
+                    inst.thread.join(5)
+                    hashes.append(store.secret("password_hash"))
+                self.assertEqual((hashes[0] == hashes[1], hashes[1] == hashes[2]), (True, False))
 
     def test_update_failure_keeps_panel(self):
         with tempfile.TemporaryDirectory() as d:
@@ -813,6 +821,24 @@ class UpdateTest(Case):
             self.assertEqual(self.running["sonarr"], expected)
             self.assertIsNone(self.store.get("job"))
 
+    def test_going_back_brings_the_password_of_that_time(self):
+        self.store.set_secret("password_hash", "o de antes")
+        inst = self.make()
+        inst.start_update(self.store.applied)
+        self.assertIsNone(self.wait(inst))
+        saved, = backup.listing(inst.backups)
+        self.assertEqual(saved["password_hash"], "o de antes")
+        inst.start_restore(saved["id"])
+        self.assertIsNone(self.wait(inst))
+        self.assertNotIn("note", inst.steps[0])  # a senha não mudou: nada a dizer
+
+        # Trocada depois do backup; e a troca ainda parou no meio.
+        self.store.set_secrets(password_hash="o de agora", app_password="agora", old_passwords=["antes"])
+        inst.start_restore(saved["id"])
+        self.assertIsNone(self.wait(inst))
+        self.assertEqual((self.store.secret("password_hash"), self.store.secret("app_password"), inst.old_passwords,
+                          inst.steps[0]["note"]), ("o de antes", None, [], "old_password"))
+
     def test_registry_refusal_is_retried(self):
         busy = WizardError("command_failed", 500, detail="error from registry: retry-after: 1ms")
         inst = self.make()
@@ -837,6 +863,218 @@ class UpdateTest(Case):
         with mock.patch.object(installer, "image_id", lambda ref: "x"), mock.patch.object(inst, "stream") as stream:
             inst.step_pull(self.store.applied)
             stream.assert_not_called()
+
+
+class FakeServices:
+    """Serviços que guardam a senha como os de verdade; `Client.request` cai aqui."""
+
+    NAMES = [n for n in installer.WITH_PASSWORD if n != "sonarr_anime"]  # os que vêm ligados
+
+    def __init__(self, password):
+        self.password = {n: password for n in self.NAMES}
+        client = lambda id, kind, name, host: {"id": id, "implementation": kind, "name": name, "fields": [  # noqa: E731
+            {"name": "host", "value": host}, {"name": "password", "value": password}]}
+        self.clients = {n: [client(1, "Deluge", "Deluge", "gluetun"), client(2, "Deluge", "Outro nome", "deluge"),
+                            client(3, "Deluge", "Da casa da praia", "10.0.0.9"), client(4, "QBittorrent", "qBittorrent", "deluge")]
+                        for n in ("sonarr", "radarr", "lidarr")} | {"prowlarr": []}
+        self.host = {n: {"id": 1, "authenticationMethod": "external", "username": "ana"} for n in self.clients}
+        self.tv = True  # a TV está conectada ao Jellyfin
+        self.refusal = 401  # como o Jellyfin recusa um login
+        self.broken = None
+
+    def request(self, client, method, path, body=None, form=None, timeout=60):
+        app = client.app
+        if app == self.broken and method in ("POST", "PUT") and "login" not in str(body) and "Authenticate" not in path:
+            raise WizardError("app_unreachable", 502, app=app, detail="caiu")
+        assert method == "GET" or "/downloadclient/" not in path or path.endswith("?forceSave=true"), path
+        return getattr(self, app if app in ("deluge", "jellyfin", "bazarr") else "arr")(app, method, path.split("?")[0], body, form)
+
+    def deluge(self, app, method, path, body, form):
+        if path == "/":
+            return None
+        rpc, given = body["method"], body["params"]
+        result = {"web.get_hosts": [["id"]], "web.connected": True, "core.get_enabled_plugins": ["Label"]}.get(rpc)
+        if rpc.startswith("auth."):
+            result = given[0] == self.password[app]
+        if rpc == "auth.change_password" and result:
+            self.password[app] = given[1]
+        return {"result": result}
+
+    def jellyfin(self, app, method, path, body, form):
+        if path in ("/Users/AuthenticateByName", "/Users/Password"):
+            if (body.get("Pw") or body.get("CurrentPw")) != self.password[app]:
+                raise WizardError("app_rejected", 502, app=app, http=self.refusal)
+            if "NewPw" in body:
+                self.password[app], self.tv = body["NewPw"], False
+        return {"/System/Info/Public": {"StartupWizardCompleted": True}, "/Library/VirtualFolders": [],
+                "/System/Configuration/encoding": {}}.get(path, {"AccessToken": "x", "User": {"Id": "7"}})
+
+    def bazarr(self, app, method, path, body, form):
+        if form:
+            assert dict(form).keys() == {"settings-auth-username", "settings-auth-password"}, form
+            self.password[app] = dict(form)["settings-auth-password"]
+        return {}
+
+    def arr(self, app, method, path, body, form):
+        if method == "GET":
+            return copy.deepcopy({"/downloadclient": self.clients[app], "/config/host": self.host[app]}.get(path))
+        if path.startswith("/config/host"):
+            assert body["password"] == body["passwordConfirmation"]
+            self.host[app], self.password[app] = body, body["password"]
+        else:
+            self.clients[app] = [body if c["id"] == body["id"] else c for c in self.clients[app]]
+
+    def deluge_password(self, app):
+        """A senha que este app usa para entrar em cada cliente de download."""
+        return [c["fields"][1]["value"] for c in self.clients[app]]
+
+
+class PasswordTest(Case):
+    OLD, NEW = "senha de antes", "senha 'nova' $ç"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.opt = types.SimpleNamespace(stack_dir=tmp.name + "/stack", project="p", port=7575)
+        self.store = Store(tmp.name + "/state")
+        self.config = config(paths={"appdata": tmp.name})
+        self.store.set_phase("done", applied=self.config, config=self.config)
+        self.store.set_secret("password_hash", hash_secret(self.OLD))
+        self.silent, self.world = set(), FakeServices(self.OLD)
+        ports = {p: n for n, p in self.config["ports"].items()}
+        self.sleep, self.sync = mock.Mock(), mock.Mock()
+        for p in (mock.patch.object(Client, "request", lambda *a, **kw: self.world.request(*a, **kw)),
+                  mock.patch.object(bazarr, "read_key", return_value="k"),
+                  mock.patch.object(deluge.time, "sleep", self.sleep), mock.patch.object(system, "run", self.sync),
+                  mock.patch.object(installer, "answers", lambda port: ports[port] not in self.silent)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.inst = installer.Installer(self.store, self.opt)
+
+    def change(self, current, new):
+        self.inst.start_password(self.config, current, new)
+        return self.wait()
+
+    def wait(self):
+        self.inst.thread.join(10)
+        return self.inst.error and self.inst.error["error"]
+
+    def opens(self, password):
+        return check_secret(password, self.store.secret("password_hash"))
+
+    def everywhere(self, password):
+        self.assertEqual(set(self.world.password.values()), {password})
+        for app in ("sonarr", "radarr", "lidarr"):
+            self.assertEqual(self.world.deluge_password(app)[:2], [password] * 2, app)
+        self.assertTrue(self.opens(password))
+        kept = pathlib.Path(self.store.dir, "secrets.json").read_text()
+        self.assertEqual(json.loads(kept).keys(), {"api_keys", "password_hash"})
+
+    def test_every_service_gets_it(self):
+        self.store.set_setup_code("código do terminal")
+        copies = {"20260101-000000": {"id": "20260101-000000"},  # de antes da 0.8.0
+                  "20260202-000000": {"id": "20260202-000000", "password_hash": "outro"}}
+        for name, manifest in copies.items():
+            pathlib.Path(self.inst.backups, name).mkdir(parents=True)
+            pathlib.Path(self.inst.backups, name, "manifest.json").write_text(json.dumps(manifest))
+        # Só esquece a antiga com a nova gravada em todos: antes disso, uma queda de energia a traria de volta.
+        self.sync.side_effect = lambda *a, **kw: self.assertEqual(
+            (set(self.world.password.values()), self.inst.old_passwords), ({self.NEW}, [self.OLD]))
+        self.assertIsNone(self.change(self.OLD, self.NEW))
+        self.sync.assert_called_once_with(["sync", "-f", self.config["paths"]["appdata"]], timeout=300, check=False)
+        self.sleep.assert_called_once_with(deluge.SAVE_SECONDS)
+        self.everywhere(self.NEW)
+        newest, oldest = backup.listing(self.inst.backups)
+        self.assertEqual(newest, copies["20260202-000000"])
+        self.assertTrue(check_secret(self.OLD, oldest["password_hash"]))
+        self.assertFalse(self.opens(self.OLD))
+        self.assertIsNone(self.store.setup_code)
+        self.assertEqual([s["id"] for s in self.inst.steps], FakeServices.NAMES)
+        self.assertEqual(self.world.deluge_password("sonarr")[2:], [self.OLD] * 2)  # clientes que não são o nosso Deluge
+        self.assertEqual(self.world.host["sonarr"]["authenticationMethod"], "external")  # escolha da pessoa no próprio app
+        self.world.tv = True
+        for name in ("deluge", "jellyfin"):  # repetir não desconecta ninguém de novo
+            self.inst.password_change(self.config, name, [self.OLD], self.NEW)()
+        self.assertTrue(self.world.tv)
+
+    def test_nothing_changes_unless_all_can(self):
+        def untouched(code, **params):
+            before = pathlib.Path(self.store.dir, "secrets.json").read_text(), dict(self.world.password)
+            with self.assertRaises(WizardError) as e:
+                self.change(self.OLD, self.NEW)
+            self.assertEqual((e.exception.code, e.exception.params), (code, params))
+            self.assertEqual((pathlib.Path(self.store.dir, "secrets.json").read_text(), self.world.password), before)
+            self.assertIsNone(self.inst.thread)
+        self.silent = {"lidarr", "jellyfin"}
+        untouched("password_not_ready", services="lidarr jellyfin")
+        self.silent = set()
+        for name in ("deluge", "jellyfin"):
+            self.world.password[name] = "trocada direto nele"
+            untouched("password_unknown", app=name)
+            if name == "jellyfin":  # um erro dele não é uma senha errada
+                self.world.refusal = 500
+                untouched("app_rejected", app=name, http="500")
+                self.world.refusal = 401
+            self.world.password[name] = self.OLD
+        with mock.patch.object(state, "write_private", side_effect=OSError(28, "No space left on device")):
+            self.assertRaises(OSError, self.change, self.OLD, self.NEW)
+        self.assertTrue(self.opens(self.OLD))
+        self.assertFalse(self.inst.old_passwords)
+        for name in ("deluge", "jellyfin"):  # trocada antes, para a mesma que ela escolheu agora
+            self.world.password[name] = self.NEW
+        self.assertIsNone(self.change(self.OLD, self.NEW))
+        self.everywhere(self.NEW)
+
+    def test_stops_in_the_middle(self):
+        for finish in ("de novo", "reinício", "outra senha", "mudar configuração"):
+            with self.subTest(finish):
+                self.setUp()
+                self.world.broken = "radarr"
+                self.assertEqual(self.change(self.OLD, self.NEW), "app_unreachable")
+                self.assertEqual({self.world.password[n] for n in ("deluge", "sonarr")}, {self.NEW})
+                self.assertEqual({self.world.password[n] for n in ("radarr", "lidarr", "bazarr", "jellyfin")}, {self.OLD})
+                self.assertTrue(self.opens(self.NEW))
+                self.fails("password_pending", self.inst.start_update, self.config)
+                self.world.broken = None
+                if finish == "de novo":
+                    self.inst.finish_password()
+                elif finish == "reinício":
+                    self.inst = installer.Installer(self.store, self.opt)
+                elif finish == "outra senha":
+                    self.assertIsNone(self.change(self.NEW, "uma terceira"))
+                    self.everywhere("uma terceira")
+                    continue
+                else:
+                    # O Deluge e o Jellyfin só se deixam reconfigurar por quem sabe a senha que eles têm.
+                    self.world.password["deluge"] = self.OLD
+                    self.store.set_secret("app_password", self.NEW)
+                    self.inst.step_deluge(self.config)
+                    self.inst.step_jellyfin(self.config)
+                    self.assertEqual({self.world.password[n] for n in ("deluge", "jellyfin")}, {self.NEW})
+                    names = [n for n in dir(self.inst) if n.startswith("step_")]
+                    with mock.patch.multiple(self.inst, **{n: mock.Mock(return_value=None) for n in names}):
+                        self.inst.start()
+                        self.assertIsNone(self.wait())
+                    self.assertFalse(self.inst.old_passwords)
+                    continue
+                self.assertIsNone(self.wait())
+                self.everywhere(self.NEW)
+                thread = self.inst.thread
+                self.inst.finish_password()  # em outra aba, por exemplo: não há mais o que terminar
+                self.assertIs(self.inst.thread, thread)
+
+    def test_order(self):
+        """O Sonarr só aceita um Deluge em que consegue entrar, e o Prowlarr, um Sonarr que responde."""
+        steps = self.inst.plan(self.config)
+        for first, then in (("deluge", "sonarr"), ("lidarr", "prowlarr"), ("jellyfin", "seerr")):
+            self.assertLess(steps.index(first), steps.index(then))
+
+    def test_failed_settings_change_goes_on_with_the_new_one(self):
+        self.store.set_secret("app_password", self.OLD)
+        self.store.set_phase("failed")
+        self.assertIsNone(self.change(self.OLD, self.NEW))
+        self.assertEqual((self.store.phase, self.store.secret("app_password")), ("failed", self.NEW))
+        self.assertFalse(self.inst.old_passwords)
 
 
 class AlertsTest(Case):
@@ -1092,6 +1330,42 @@ class HttpTest(Case):
             self.assertEqual(call("/api/panel/alerts/test", {}), {"ok": True})
         send.assert_called_once_with(topics[3], "test")
 
+    def test_password_change(self):
+        self.store.set_phase("done", applied=config(), config=config())
+        self.store.set_secret("password_hash", hash_secret("senha de agora"))
+        by_code = self.call("POST", "/api/login", {"code": self.code})[0].getheader("Set-Cookie").split(";")[0]
+        self.store.set_setup_code(None)
+        mine, tablet = (self.call("POST", "/api/login", {"username": "ana", "password": "senha de agora"})[0]
+                        .getheader("Set-Cookie").split(";")[0] for _ in range(2))
+        change = lambda current, new: self.call("POST", "/api/panel/password", {  # noqa: E731
+            "current_password": current, "new_password": new}, Cookie=mine)[1]
+        inside = lambda cookie: self.call("GET", "/api/session", Cookie=cookie)[1]["authenticated"]  # noqa: E731
+        with mock.patch.object(self.app.inst, "start_password", side_effect=WizardError("password_not_ready")) as start:
+            for current, new, code in (("errada", "uma senha nova", "login_wrong"), ("senha de agora", "curta", "password_invalid"),
+                                       ("senha de agora", "senha de agora", "password_same"), ("", "", "login_wrong")):
+                self.assertEqual(change(current, new)["error"], code)
+            start.assert_not_called()
+            self.assertEqual(change("senha de agora", "uma senha nova")["error"], "password_not_ready")
+            self.assertTrue(inside(tablet))
+            start.side_effect = None
+            self.assertEqual(change("senha de agora", "uma senha nova"), {"ok": True})
+            self.assertEqual(start.call_args.args[1:], ("senha de agora", "uma senha nova"))
+        self.assertEqual([inside(c) for c in (mine, tablet, by_code)], [True, False, False])
+        with mock.patch.object(self.app.inst, "finish_password") as finish:
+            self.assertEqual(self.call("POST", "/api/panel/password/finish", {}, Cookie=mine)[1], {"ok": True})
+        finish.assert_called_once_with()
+
+        now = self.store.secret("password_hash")
+        copies = [{"id": n, "created": 1, "size": 1, "changed": [], **h} for n, h in
+                  enumerate(({"password_hash": "outro"}, {"password_hash": now}, {}))]  # a última é de antes da 0.8.0
+        with mock.patch.object(self.app.inst, "containers", list), mock.patch.object(backup, "listing", return_value=copies):
+            for olds in ([], ["antes"]):
+                self.store.set_secret("old_passwords", olds or None)
+                panel = self.call("GET", "/api/panel", Cookie=mine)[1]
+                self.assertEqual(panel["password_pending"], bool(olds))
+                self.assertEqual([b["other_password"] for b in panel["backups"]], [True, False, False])
+                self.assertNotIn(now, json.dumps(panel))
+
     def test_lockout(self):
         for _ in range(5):
             self.assertEqual(self.call("POST", "/api/login", {"code": "ERRADO"})[0].status, 401)
@@ -1133,7 +1407,7 @@ class TextsTest(Case):
             f"anime.{m}{s}" for m in ("shows", "folder", "server") for s in ("", "_hint")} | {
             f"alert.disk_{disk}" for disk in ("data", "system", "both")} | {
             f"alerts.{state}{vpn}" for state in ("on", "off") for vpn in ("", "_vpn")} | {
-            f"{kind}.{k}" for kind in ("update", "restore") for k in ("title", "intro", "done", "failed")} if k not in texts], [])
+            f"{kind}.{k}" for kind in ("update", "restore", "password") for k in ("title", "intro", "done", "failed")} if k not in texts], [])
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ python3 tests/e2e/update.py                  # ao mexer em atualização, backup
 python3 tests/e2e/audio.py                   # ao mexer em perfis, regras de idioma ou preferências do Jellyfin; --tag develop testa a próxima versão dos apps
 python3 tests/e2e/providers.py               # ao mexer em provedores ou credenciais de VPN
 python3 tests/e2e/alerts.py --vpn /caminho/wg.conf   # ao mexer nos avisos; sem --vpn, só a parte do disco
+python3 tests/e2e/password.py                # ao mexer na senha ou no login de um serviço; com e sem --vpn podem rodar juntos
 ```
 
 ## Mapa
@@ -49,7 +50,8 @@ python3 tests/e2e/alerts.py --vpn /caminho/wg.conf   # ao mexer nos avisos; sem 
 - **Segredos:** ficam em `secrets.json` e `.env` (0600), nunca no `compose.yaml`, nos registros ou na resposta da API. Valor sensível novo entra em `Installer._sensitive()`.
 - **Avisos no celular:** passam por um serviço de terceiros, e quem souber o tópico os lê. Nunca inclua títulos, endereços, IPs ou nomes.
 - **Disco cheio:** o painel precisa ligar e aceitar o login sem conseguir gravar nada, porque é ali que a pessoa vai olhar. Um teste confere.
-- **Senha em texto:** existe só durante a instalação e é apagada no fim.
+- **Senha em texto:** existe só durante uma instalação ou troca de senha e é apagada no fim.
+- **Serviço com login próprio:** entra em `WITH_PASSWORD` e ganha um `password_change()`. Sem isso, a troca de senha o deixaria com a antiga.
 - **Rotas:** toda rota nova exige sessão, salvo motivo forte; um teste confere isso.
 - **Página:** use `el()`, que insere texto como texto. Nunca `innerHTML`. A CSP proíbe script e estilo inline.
 - **Textos:** todos em `web/i18n/pt-BR.json`. Erro novo é `WizardError("codigo")` com a chave `error.codigo`; um teste confere. O texto diz o que houve e o que fazer.
@@ -89,6 +91,11 @@ python3 tests/e2e/alerts.py --vpn /caminho/wg.conf   # ao mexer nos avisos; sem 
 - O ntfy corta o texto em 100 bytes no iPhone, e acento conta como dois. Um teste confere.
 - O painel e os avisos usam o mesmo limite de disco (`low_disks()`) e os mesmos textos (`alert.disk_*`).
 - Os downloads prontos continuam no Deluge. Por causa do hardlink, apagar um título só no Radarr ou no Sonarr não libera espaço; por isso o aviso cita também o Deluge.
+- A troca de senha confere todos os serviços antes de mudar o primeiro. Se parar no meio, `old_passwords` fica em `secrets.json` até `finish_password()` ou uma instalação terminar; enquanto existir, algum serviço pode estar com uma delas.
+- O teste de conexão do Sonarr com o Deluge passa mesmo com a senha errada, porque reaproveita a sessão aberta. O mesmo vale para o Radarr e o Lidarr. Para saber que senha eles usam, leia o banco de dados deles.
+- O Deluge só grava a senha no disco 5 segundos depois da troca; daí a espera em `apps/deluge.py`. O `sync` antes de esquecer as senhas antigas cobre o que os outros ainda não gravaram.
+- Ao trocar a senha, o Jellyfin desconecta os outros aparelhos da conta; os outros serviços mantêm as sessões abertas. O Seerr entra pelo Jellyfin e não tem senha própria.
+- O hash da senha vai no manifesto do backup, porque voltar traz a senha daquele momento. Backups anteriores à 0.8.0 o recebem na primeira troca (`note_password()`).
 - O Watchtower usa escopo próprio para nunca atualizar containers de outras stacks.
 - O WireGuard roda no kernel: parar ou pausar o container de `fake-vpn.sh` não derruba o túnel. Use `ip link set wg0 down` dentro dele.
 - Dois gluetun com a mesma chave WireGuard derrubam um ao outro. Não rode duas stacks de teste com o mesmo `wg.conf`.

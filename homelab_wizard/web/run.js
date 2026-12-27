@@ -1,27 +1,31 @@
 // Depois das escolhas: acompanhar a instalação, escolher indexers e usar o painel.
-import { api, asyncButton, button, confirm, el, errorText, explain, has, note, serviceName, size, t } from "./lib.js";
+import { api, asyncButton, button, confirm, el, errorText, explain, field, has, note, passwordField, serviceName, size, t } from "./lib.js";
 import { rack } from "./rack.js";
 
 const NTFY = { android: "https://play.google.com/store/apps/details?id=io.heckel.ntfy", iphone: "https://apps.apple.com/app/ntfy/id1625396347" };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const stepName = (id) => (has(`task.${id}`) ? t(`task.${id}`) : t("task.configure", { name: serviceName(id) }));
+
+function stepName(id, kind) {
+  if (kind === "password") return id === "jellyfin" ? t("password.jellyfin") : serviceName(id);
+  return has(`task.${id}`) ? t(`task.${id}`) : t("task.configure", { name: serviceName(id) });
+}
 
 function header(...extra) {
   return el("header", { class: "top" }, el("span", { class: "brand" }, "Homelab Wizard"), ...extra);
 }
 
 // Containers sobem juntos na etapa "start"; cada um acende quando a configuração dele termina.
-function rackStates({ steps, error }, services) {
+function rackStates({ kind, steps, error }, services) {
   const by = Object.fromEntries(steps.map((s) => [s.id, s.status]));
   const silent = (error?.params?.services || "").split(" ");
   const led = { done: "on", running: "busy", failed: "fail" };
   const started = by.start === "done";
-  // Numa atualização, tudo segue no ar até o backup começar, e volta se ele falhar.
-  const untouched = ["pending", "failed"].includes(by.backup);
+  // Numa atualização, tudo segue no ar até o backup começar, e volta se ele falhar. Trocar a senha não para nada.
+  const untouched = kind === "password" || ["pending", "failed"].includes(by.backup);
   const all = started ? (by.update_check === "running" ? "busy" : "on") : untouched ? "on" : "off";
   return Object.fromEntries([...Object.keys(services), "gluetun"].map((id) => {
     const own = by[id === "gluetun" ? "vpn" : id];
-    return [id, silent.includes(id) ? "fail" : own ? led[own] || (started ? "busy" : "off") : all];
+    return [id, silent.includes(id) ? "fail" : own ? led[own] || (started ? "busy" : all) : all];
   }));
 }
 
@@ -29,13 +33,26 @@ const restore = (id) => api("POST", "/api/panel/restore", { id });
 const when = (backup) => new Date(backup.created * 1000).toLocaleString(document.documentElement.lang, { dateStyle: "long", timeStyle: "short" });
 
 function askRestore(backup, onStart) {
-  confirm(t("restore.ask", { date: when(backup) }), [t("restore.ask_text"), t("restore.ask_media")], t("backups.restore"), async () => {
+  const text = [t("restore.ask_text"), ...(backup.other_password ? [t("restore.ask_password")] : []), t("restore.ask_media")];
+  confirm(t("restore.ask", { date: when(backup) }), text, t("backups.restore"), async () => {
     await restore(backup.id);
     onStart();
   });
 }
 
-// Acompanha a instalação, uma atualização ou a volta a um backup: são todas etapas do mesmo tipo.
+function askPassword(username, onStart) {
+  // Escondido, diz ao gerenciador de senhas do navegador de quem é a senha que mudou.
+  const user = el("input", { type: "text", autocomplete: "username", value: username, readonly: true, hidden: true });
+  const current = el("input", { type: "password", autocomplete: "current-password" });
+  const next = el("input", { type: "password", autocomplete: "new-password" });
+  const content = [t("password.ask_devices"), user, field(t("account.current"), current), passwordField(t("password.new"), next, t("account.password_hint"))];
+  confirm(t("password.change"), content, t("password.change"), async () => {
+    await api("POST", "/api/panel/password", { current_password: current.value, new_password: next.value });
+    onStart();
+  });
+}
+
+// Acompanha a instalação, uma atualização, a volta a um backup ou a troca da senha: são todas etapas do mesmo tipo.
 export async function installing(root, system, { onDone, onChange, onPanel }) {
   const list = el("ol", { class: "progress" });
   const aside = el("aside");
@@ -43,18 +60,18 @@ export async function installing(root, system, { onDone, onChange, onPanel }) {
   const log = el("pre", { class: "code", tabindex: "0" });
   const title = el("h1", { tabindex: "-1" }, t("install.title"));
   const intro = el("p", {}, t("install.intro"));
-  root.replaceChildren(header(), el("div", { class: "layout" },
-    el("main", {}, el("div", { class: "intro" }, title, intro), list, result,
-      el("details", {}, el("summary", {}, t("install.log")), log)), aside));
+  const details = el("details", {}, el("summary", {}, t("install.log")), log);
+  root.replaceChildren(header(), el("div", { class: "layout" }, el("main", {}, el("div", { class: "intro" }, title, intro), list, result, details), aside));
   title.focus();
 
   let seen = 0;
   const lines = [];
   let last = "";
+  let watched = false; // o trabalho terminou diante da pessoa, e não antes de ela abrir a página
   const disk = await api("POST", "/api/storage", system.config.paths).then((s) => s.data).catch(() => null);
   const again = () => installing(root, system, { onDone, onChange, onPanel });
-  const retry = (label) => asyncButton(label, t("review.starting"), async () => {
-    await api("POST", "/api/install");
+  const retry = (label, path = "/api/install") => asyncButton(label, t("review.starting"), async () => {
+    await api("POST", path);
     again();
   }, (n) => result.append(n));
 
@@ -80,19 +97,28 @@ export async function installing(root, system, { onDone, onChange, onPanel }) {
     if (key !== last) {
       last = key;
       list.replaceChildren(...s.steps.map((step) => el("li", { class: step.status },
-        el("span", { class: "led", "aria-hidden": "true" }), el("span", {}, stepName(step.id)),
+        el("span", { class: "led", "aria-hidden": "true" }), el("span", {}, stepName(step.id, s.kind)),
         el("span", { class: "hint" }, t(`status.${step.status}`)),
         step.note && el("span", { class: "extra" }, t(`note.${step.note}`)))));
       aside.replaceChildren(rack({ services: system.services, config: system.config, disk, states: rackStates(s, system.services) }));
     }
+    details.hidden = !lines.length;
     if (s.kind !== "install") {
       title.textContent = t(`${s.kind}.title`);
       intro.textContent = t(`${s.kind}.intro`);
     }
     if (s.running) {
+      watched = true;
       result.replaceChildren();
       await sleep(1000);
       continue;
+    }
+    if (s.kind === "password" && s.error) {
+      title.textContent = t("password.failed");
+      intro.textContent = t("password.failed_intro");
+      result.replaceChildren(note("bad", errorText(s.error.error, s.error.params)),
+        el("div", { class: "actions" }, retry(t("password.finish"), "/api/panel/password/finish"), button(t("update.to_panel"), onPanel, "quiet")));
+      return;
     }
     if (s.kind !== "install" && s.error) {
       // Falhou antes de ligar as versões novas: tudo continua como estava.
@@ -106,12 +132,14 @@ export async function installing(root, system, { onDone, onChange, onPanel }) {
           button(t("update.to_panel"), onPanel, "quiet")));
       return;
     }
-    if (s.phase === "done") {
+    // Com uma mudança de configuração parada, a fase continua "failed" depois de outro trabalho dar certo.
+    if (s.phase === "done" || (watched && s.kind !== "install")) {
       if (s.steps.length) await sleep(800);
       if (s.kind === "install") return onDone();
-      const idle = s.steps.some((step) => step.note === "up_to_date");
+      const noted = (text) => s.steps.some((step) => step.note === text);
       const recovered = s.steps.some((step) => step.id === "recover");
-      return onDone(t(idle ? "update.nothing" : recovered ? "update.recovered" : `${s.kind}.done`));
+      return onDone([t(noted("up_to_date") ? "update.nothing" : recovered ? "update.recovered" : `${s.kind}.done`),
+        noted("old_password") && t("note.old_password")].filter(Boolean).join(" "));
     }
     if (s.phase === "reboot") {
       title.textContent = t("reboot.title");
@@ -205,6 +233,9 @@ export async function panel(root, system, { onChange, onIndexers, onLogout, onJo
   const say = (n) => message.replaceChildren(n);
   const alerts = el("section", { class: "stack" });
   const backups = el("section", { class: "stack" });
+  const password = el("section", { class: "stack" }, el("h2", {}, t("password.heading")), el("p", { class: "hint" }, t("password.about")),
+    el("div", { class: "actions" }, button(t("password.change"), () => askPassword(system.config.username, onJob), "quiet small")));
+  const unfinished = el("div");
   const title = el("h1", { tabindex: "-1" }, t("panel.title"));
   const updating = button(t("panel.update"), () => confirm(t("update.ask"), [t("update.ask_text")], t("panel.update"), async () => {
     await api("POST", "/api/panel/update");
@@ -212,7 +243,7 @@ export async function panel(root, system, { onChange, onIndexers, onLogout, onJo
   }), "quiet small");
   root.replaceChildren(
     header(button(t("panel.indexers"), onIndexers, "quiet small"), button(t("panel.change"), onChange, "quiet small"), updating, button(t("panel.logout"), onLogout, "quiet small")),
-    el("div", { class: "layout" }, el("main", {}, el("div", { class: "intro" }, title, top), message, apps, alerts, backups), aside));
+    el("div", { class: "layout" }, el("main", {}, el("div", { class: "intro" }, title, top), unfinished, message, apps, alerts, password, backups), aside));
 
   const led = (s) => (s.state !== "running" ? "fail" : s.health === "unhealthy" ? "fail" : s.health === "starting" ? "busy" : "on");
   const url = (port) => `http://${location.hostname}:${port}`;
@@ -223,7 +254,7 @@ export async function panel(root, system, { onChange, onIndexers, onLogout, onJo
     const vpn = p.services.find((s) => s.name === "gluetun");
     top.replaceChildren(...[
       broken.length ? note("bad", t("panel.broken", { names: broken.map((s) => serviceName(s.name)).join(", ") }))
-        : el("p", {}, t("panel.all_good", { username: p.username })),
+        : !p.password_pending && el("p", {}, t("panel.all_good", { username: p.username })),
       p.vpn.enabled && (led(vpn) === "on" ? note("good", t("panel.vpn_on", { ip: p.vpn.ip || "?" })) : note("bad", t("panel.vpn_off"))),
       !p.vpn.enabled && note("", t("panel.no_vpn")),
       ...p.low_disks.map((d) => note("", t(`alert.${d.name}`, { size: size(d.free) }))),
@@ -238,8 +269,17 @@ export async function panel(root, system, { onChange, onIndexers, onLogout, onJo
     }
     aside.replaceChildren(rack({ services: system.services, config: system.config, disk: p.storage, states: Object.fromEntries(p.services.map((s) => [s.name, led(s)])) }),
       el("p", { class: "legend" }, t("panel.files", { path: p.stack_dir })));
+    drawUnfinished(p.password_pending);
     drawAlerts(p.alerts, p.vpn.enabled);
     drawBackups(p.backups);
+  }
+
+  let pending = false;
+  function drawUnfinished(now) {
+    if (now === pending) return; // não troca o botão que a pessoa está usando
+    pending = now;
+    const finish = asyncButton(t("password.finish"), t("confirm.busy"), async () => { await api("POST", "/api/panel/password/finish"); onJob(); }, say, "small");
+    unfinished.replaceChildren(...(pending ? [note("bad", el("p", {}, t("password.pending")), finish)] : []));
   }
 
   let topic;

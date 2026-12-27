@@ -1,7 +1,11 @@
+import time
+
 from ..errors import WizardError
 from .http import Client
 
 DEFAULT_PASSWORD = "deluge"
+# A senha nova só vai para o disco 5 segundos depois da troca.
+SAVE_SECONDS = 6
 
 
 class Deluge:
@@ -17,15 +21,34 @@ class Deluge:
         return r["result"]
 
 
-def configure(port, password, torrent_port):
+def _sign_in(port, passwords):
+    """Entra com a primeira senha que o Deluge aceitar e a devolve também."""
     d = Deluge(port)
     d.http.wait("/")
-    if not d.rpc("auth.login", password):
-        if not d.rpc("auth.login", DEFAULT_PASSWORD):
-            raise WizardError("app_password", 502, app="deluge")
-        d.rpc("auth.change_password", DEFAULT_PASSWORD, password)
-        if not d.rpc("auth.login", password):
-            raise WizardError("app_password", 502, app="deluge")
+    for password in passwords:
+        if d.rpc("auth.login", password):
+            return d, password
+    raise WizardError("app_password", 502, app="deluge")
+
+
+def _replace(d, current, new):
+    if current != new and not d.rpc("auth.change_password", current, new):
+        raise WizardError("app_password", 502, app="deluge")
+
+
+def password_change(port, known, new):
+    """Confere que uma das senhas abre o Deluge e devolve a função que a troca."""
+    d, current = _sign_in(port, known)
+
+    def change():
+        _replace(d, current, new)
+        time.sleep(SAVE_SECONDS)
+    return change
+
+
+def configure(port, password, torrent_port, old=()):
+    d, current = _sign_in(port, [password, *old, DEFAULT_PASSWORD])
+    _replace(d, current, password)
     hosts = d.rpc("web.get_hosts")
     if not hosts:
         raise WizardError("app_rejected", 502, app="deluge", http=200, detail="no daemon")

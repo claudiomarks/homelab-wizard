@@ -55,6 +55,10 @@ def _dir(root, backup_id):
     return os.path.join(root, backup_id)
 
 
+def _write_manifest(folder, manifest):
+    write_private(os.path.join(folder, "manifest.json"), json.dumps(manifest, indent=2, ensure_ascii=False))
+
+
 def save(root, appdata, names, details):
     """Grava a cópia e devolve o id. Só ganha o nome final depois de completa."""
     os.makedirs(root, mode=0o700, exist_ok=True)
@@ -71,7 +75,7 @@ def save(root, appdata, names, details):
                 "--anchored", "--no-wildcards", *skip, "--directory", appdata, *names], timeout=3600, umask=0o077)
     manifest = {"id": backup_id, "created": int(time.time()), "size": os.path.getsize(archive), "raw": raw,
                 "names": names, **details}
-    write_private(os.path.join(partial, "manifest.json"), json.dumps(manifest, indent=2, ensure_ascii=False))
+    _write_manifest(partial, manifest)
     os.rename(partial, _dir(root, backup_id))
     return backup_id
 
@@ -88,6 +92,13 @@ def listing(root):
     """Cópias completas, da mais nova para a mais antiga."""
     names = os.listdir(root) if os.path.isdir(root) else []
     return [load(root, n) for n in sorted(names, reverse=True) if re.fullmatch(r"\d{8}-\d{6}", n)]
+
+
+def note_password(root, password_hash):
+    """Diz qual era a senha nas cópias que não a registram: as de antes da 0.8.0, quando ela não mudava."""
+    for saved in listing(root):
+        if "password_hash" not in saved:
+            _write_manifest(_dir(root, saved["id"]), {**saved, "password_hash": password_hash})
 
 
 def prune(root):

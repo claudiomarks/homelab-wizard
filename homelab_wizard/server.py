@@ -105,13 +105,17 @@ class App:
             raise WizardError("install_running", 409)
         if self.store.applied:
             # Os apps já têm uma senha: só quem a conhece reaplica a configuração.
-            current = str(req.body.get("current_password") or "")
-            self.auth.logout(self.auth.login_password(self.store.config["username"], current))
+            current = self._current_password(req)
             if req.body.get("username") not in (None, "", self.store.config["username"]):
                 raise WizardError("username_locked")
             req.body["password"] = current
         config = settings.apply(self.store, req.body)
         return {"compose": compose.render(*self.inst.build(config))[0]}
+
+    def _current_password(self, req):
+        current = str(req.body.get("current_password") or "")
+        self.auth.logout(self.auth.login_password(self.store.config["username"], current))
+        return current
 
     def install(self, req):
         self.inst.start()
@@ -144,6 +148,7 @@ class App:
 
     def panel(self, req):
         c = self._applied()
+        password = self.store.secret("password_hash")
         by_name = {x["Service"]: x for x in self.inst.containers()}
         names = (["gluetun"] if c["vpn"]["enabled"] else []) + enabled_services(c)
         services = []
@@ -155,8 +160,9 @@ class App:
                                               "ip": self.inst.vpn_ip() if c["vpn"]["enabled"] else None},
                 "storage": system.location(c["paths"]["data"]), "stack_dir": self.opt.stack_dir,
                 "low_disks": alerts.low_disks(c), "alerts": (self.store.get("alerts") or {}).get("topic"),
-                "username": c["username"], "running": self.inst.running,
-                "backups": [{k: b[k] for k in ("id", "created", "size", "changed")}
+                "username": c["username"], "running": self.inst.running, "password_pending": bool(self.inst.old_passwords),
+                "backups": [{**{k: b[k] for k in ("id", "created", "size", "changed")},
+                             "other_password": b.get("password_hash", password) != password}
                             for b in backup.listing(self.inst.backups)]}
 
     def _service(self, req):
@@ -187,6 +193,20 @@ class App:
         self.inst.start_restore(req.body.get("id"))
         return {"ok": True}
 
+    def password(self, req):
+        c = self._applied()
+        current, new = self._current_password(req), str(req.body.get("new_password") or "")
+        settings.check_account(c["username"], new)
+        if new == current:
+            raise WizardError("password_same")
+        self.inst.start_password(c, current, new)
+        self.auth.logout_others(req.token)
+        return {"ok": True}
+
+    def finish_password(self, req):
+        self.inst.finish_password()
+        return {"ok": True}
+
     def set_alerts(self, req):
         self._applied()
         if req.body.get("on"):
@@ -211,7 +231,8 @@ class App:
         ("GET", "/api/panel"): (panel, True), ("POST", "/api/panel/restart"): (restart, True),
         ("GET", "/api/panel/logs"): (logs, True), ("POST", "/api/panel/update"): (update, True),
         ("POST", "/api/panel/restore"): (restore, True), ("POST", "/api/panel/alerts"): (set_alerts, True),
-        ("POST", "/api/panel/alerts/test"): (test_alert, True),
+        ("POST", "/api/panel/alerts/test"): (test_alert, True), ("POST", "/api/panel/password"): (password, True),
+        ("POST", "/api/panel/password/finish"): (finish_password, True),
     }
 
 

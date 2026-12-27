@@ -1,6 +1,6 @@
 // Passos de configuração. Cada passo devolve os nós da tela e, se precisar, um `leave`
 // que valida antes de avançar (retorna um erro em texto ou nada).
-import { api, asyncButton, button, el, explain, field, note, serviceName, size, t } from "./lib.js";
+import { api, asyncButton, button, el, explain, field, note, passwordField, serviceName, size, t } from "./lib.js";
 import { rack } from "./rack.js";
 
 const DRAFT = "homelab-wizard-draft";
@@ -408,18 +408,11 @@ export function setup(root, system, { onInstall, onCancel }) {
     user.addEventListener("input", () => { config.username = user.value.trim(); });
     const pass = el("input", { type: "password", autocomplete: "new-password", value: secret.password });
     pass.addEventListener("input", () => { secret.password = pass.value; });
-    const passField = field(t("account.password"), pass, t("account.password_hint"));
-    const toggle = button(t("account.show"), () => {
-      pass.type = pass.type === "password" ? "text" : "password";
-      toggle.textContent = t(pass.type === "password" ? "account.show" : "account.hide");
-    }, "quiet");
-    const row = el("div", { class: "with-button" });
-    pass.replaceWith(row);
-    row.append(pass, toggle);
     const zone = el("select", { onchange: (e) => { config.timezone = e.target.value; } },
       [...new Set([config.timezone, ...Intl.supportedValuesOf("timeZone")])].map((z) => el("option", { value: z }, z.replaceAll("_", " "))));
     zone.value = config.timezone;
-    return [el("form", { class: "stack", onsubmit: (e) => e.preventDefault() }, field(t("account.username"), user, t("account.username_hint")), passField,
+    return [el("form", { class: "stack", onsubmit: (e) => e.preventDefault() }, field(t("account.username"), user, t("account.username_hint")),
+      passwordField(t("account.password"), pass, t("account.password_hint")),
       field(t("account.timezone"), zone))];
   }
 

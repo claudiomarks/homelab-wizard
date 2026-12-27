@@ -71,7 +71,7 @@ A configuração inclui:
 Antes de cada atualização, a ferramenta guarda em `/var/lib/homelab-wizard/backups` os bancos de dados e ajustes de cada serviço e a configuração do painel. As versões antigas dos serviços ficam guardadas no próprio Docker. Ficam os 2 backups mais recentes.
 
 - **O que não entra:** filmes, séries, músicas e downloads. Cache, capas e registros também ficam de fora, mas continuam no lugar quando você volta.
-- **O que se perde ao voltar:** o que mudou nos serviços depois do backup, como títulos adicionados e episódios marcados como vistos.
+- **O que se perde ao voltar:** o que mudou nos serviços depois do backup, como títulos adicionados e episódios marcados como vistos. Se você trocou a senha nesse meio tempo, ela também volta a ser a de antes.
 - **Quanto demora:** os serviços ficam parados durante a cópia, de alguns segundos a um ou dois minutos. O mais lento costuma ser o Jellyfin, que organiza o banco de dados antes de desligar. Sem versão nova, nada para.
 - **Se faltar energia no meio:** ao ligar, a ferramenta termina ou desfaz a operação sozinha.
 - **Watchtower:** ele atualiza por conta própria, sem backup. Ao voltar para um backup, ele é desligado, para não trazer a versão com problema de volta.
@@ -90,13 +90,24 @@ Eles chegam pelo [ntfy](https://ntfy.sh), um aplicativo gratuito e de código ab
 - **Privacidade:** os avisos passam pelo ntfy.sh, um serviço de terceiros, que os guarda por 12 horas. Eles não citam títulos, endereços nem senhas. Quem souber o nome do tópico também os recebe; por isso ele é sorteado. Para trocar de tópico, desative e ative de novo.
 - **O que não gera aviso:** se o servidor ficar sem energia ou sem internet, ele não consegue enviar nada.
 
+## Senha
+
+A mesma senha abre o painel e todos os serviços. O botão "Trocar senha", no painel, muda em todos de uma vez, em alguns segundos e sem desligar nada.
+
+- **O que pede a senha nova:** no Jellyfin, a TV, o celular e os outros aparelhos que usam a sua conta. Outros navegadores abertos neste painel também saem. Nos outros serviços, uma página que já estava aberta continua aberta.
+- **Outras contas:** quem você cadastrou no Jellyfin ou no Seerr continua com a própria senha.
+- **Troque sempre pelo painel:** se você mudar a senha direto no Deluge ou no Jellyfin, a ferramenta deixa de entrar neles, e nem a troca nem "Mudar configuração" funcionam até a senha voltar a ser a mesma.
+- **Se algo falhar:** antes de começar, a ferramenta confere se todos podem receber a senha nova; se um não puder, nada muda. Se um serviço cair no meio, o painel mostra o botão "Terminar a troca". Depois de uma queda de energia, ela termina sozinha.
+
+Se você esqueceu a senha, `sudo homelab-wizard code` abre o painel, mas a troca ainda pede a senha atual: o Deluge e o Jellyfin só aceitam uma nova de quem conhece a antiga.
+
 ## Segurança
 
 O serviço roda como root, porque precisa montar discos, instalar drivers e controlar o Docker. Trate o acesso ao painel como acesso ao servidor:
 
 - ele só responde a endereços de rede local e do Tailscale. **Não abra a porta 7575 no roteador**;
 - o tráfego é HTTP, sem criptografia, como nos próprios serviços. Use em uma rede em que você confia;
-- a senha em texto é apagada quando a instalação termina; fica só o hash. As chaves de API e a credencial da VPN ficam em arquivos que só o root lê.
+- a senha em texto só fica no servidor durante uma instalação ou uma troca de senha. Depois, a ferramenta guarda só o hash. As chaves de API e a credencial da VPN ficam em arquivos que só o root lê.
 
 ## Comandos
 
@@ -106,7 +117,7 @@ O serviço roda como root, porque precisa montar discos, instalar drivers e cont
 | `sudo journalctl -u homelab-wizard` | Mostra os registros da ferramenta |
 | `sudo bash install.sh --uninstall` | Remove a ferramenta; serviços e mídias ficam |
 
-O código dá acesso ao painel, mas mudar a configuração ainda exige a senha original, porque os serviços a usam.
+O código dá acesso ao painel, mas mudar a configuração ou a senha ainda exige a [senha atual](#senha), porque os serviços a usam.
 
 Variáveis aceitas pelo `install.sh`: `HOMELAB_WIZARD_PORT` (padrão 7575), `HOMELAB_WIZARD_REPO` e `HOMELAB_WIZARD_REF`.
 
@@ -125,6 +136,7 @@ python3 tests/e2e/update.py                      # atualiza versões antigas rea
 python3 tests/e2e/audio.py                       # o que "dublado" e "legendado" baixariam, com um site de busca falso
 python3 tests/e2e/providers.py                   # o gluetun aceita o que geramos para cada provedor?
 python3 tests/e2e/alerts.py --vpn /tmp/wg.conf   # derruba a VPN, enche um disco e confere os avisos
+python3 tests/e2e/password.py                    # troca a senha de todos os serviços, com quedas no meio
 python3 tests/e2e/run.py --clean && tests/e2e/fake-vpn.sh down
 ```
 

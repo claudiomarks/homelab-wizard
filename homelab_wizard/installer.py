@@ -15,7 +15,7 @@ import urllib.request
 
 from . import backup, compose, settings, system
 from .apps import arr, bazarr, deluge, jellyfin, seerr
-from .auth import hash_secret
+from .auth import check_secret, hash_secret
 from .catalog import (GLUETUN_IMAGE, SERVICES, TORRENT_DIRS, behind_vpn, enabled_services, internal_host,
                       libraries, profile_name, quality_of)
 from .errors import WizardError
@@ -29,6 +29,8 @@ CHECK_SECONDS = 180
 PULL_WAITS = (3, 10)
 # O Jellyfin otimiza o banco de dados ao desligar; matá-lo no meio estragaria a cópia limpa.
 STOP = ["--timeout", "120"]
+# Serviços com senha própria. O Deluge vem antes dos que entram nele; o Seerr usa a do Jellyfin.
+WITH_PASSWORD = ("deluge", "sonarr", "sonarr_anime", "radarr", "lidarr", "prowlarr", "bazarr", "jellyfin")
 APT_ENV = {**os.environ, "DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "a"}
 
 
@@ -56,6 +58,8 @@ class Installer:
             store.set_phase("resume")
         elif store.get("job"):
             self._recover(store.get("job"))
+        else:
+            self.finish_password()
 
     # ------------------------------------------------------------ utilidades
 
@@ -75,7 +79,7 @@ class Installer:
         vpn_env = self.store.secret("vpn_env") or {}
         values = [v for k, v in vpn_env.items() if re.search("KEY|PASSWORD|USER", k)]
         values += list(self.store.secret("api_keys").values())
-        values.append(self.store.secret("app_password"))
+        values += [self.store.secret("app_password"), *self.old_passwords]
         return [v for v in values if v]
 
     def stream(self, cmd, timeout=1800, env=None, cwd=None):
@@ -175,13 +179,10 @@ class Installer:
         steps += ["folders", "files", "pull"]
         if config["vpn"]["enabled"]:
             steps.append("vpn")
-        steps += ["start", "deluge"]
-        enabled = enabled_services(config)
-        steps += [n for n in ("sonarr", "sonarr_anime", "radarr", "lidarr") if n in enabled]
-        steps.append("prowlarr")
-        if "bazarr" in enabled:
-            steps.append("bazarr")
-        return steps + ["jellyfin", "seerr"]
+        return steps + ["start", *self.with_password(config), "seerr"]
+
+    def with_password(self, config):
+        return [n for n in WITH_PASSWORD if n in enabled_services(config)]
 
     def start(self):
         with self.lock:
@@ -197,6 +198,8 @@ class Installer:
         with self.lock:
             if self.running:
                 raise WizardError("install_running", 409)
+            if self.old_passwords:  # o backup guardaria serviços com senhas diferentes
+                raise WizardError("password_pending", 409)
             self._launch("update", ["update_pull", "backup", "start", "update_check"], config)
 
     def start_restore(self, backup_id):
@@ -209,6 +212,55 @@ class Installer:
                 raise WizardError("install_running", 409)
             self.restoring = found
             self._launch("restore", ["restore", "start", "update_check"], config)
+
+    @property
+    def old_passwords(self):
+        """Senhas que algum serviço ainda pode ter: só existem enquanto uma troca não termina."""
+        return self.store.secret("old_passwords") or []
+
+    def start_password(self, config, current, new):
+        """Troca a senha deste painel e a de todos os serviços. Só começa se cada um puder receber a nova."""
+        if self.running:
+            raise WizardError("install_running", 409)
+        names = self.with_password(config)
+        silent = [n for n in names if not answers(config["ports"][n])]
+        if silent:
+            raise WizardError("password_not_ready", 409, services=" ".join(silent))
+        old = [current, *self.old_passwords]
+        for name in names:
+            try:
+                self.password_change(config, name, old, new)
+            except WizardError as e:
+                if e.code != "app_password":
+                    raise
+                raise WizardError("password_unknown", 409, app=name)
+        with self.lock:
+            if self.running:
+                raise WizardError("install_running", 409)
+            backup.note_password(self.backups, self.store.secret("password_hash"))
+            self.store.set_secrets(password_hash=hash_secret(new), app_password=new, old_passwords=old)
+            self.store.set_setup_code(None)
+            self._launch("password", names, config)
+
+    def finish_password(self):
+        """Continua uma troca que parou no meio."""
+        with self.lock:
+            if self.running:
+                raise WizardError("install_running", 409)
+            if self.old_passwords:
+                self._launch("password", self.with_password(self.store.applied), self.store.applied)
+
+    def password_change(self, config, name, old, new):
+        """Confere que o serviço pode receber a senha nova e devolve a função que faz a troca nele."""
+        port, username = config["ports"][name], config["username"]
+        if name == "deluge":
+            return deluge.password_change(port, [*old, new], new)
+        if name == "jellyfin":
+            return jellyfin.password_change(port, username, [*old, new], new)
+        if name == "bazarr":
+            return bazarr.password_change(port, config["paths"]["appdata"], username, new)
+        return arr.password_change(name, port, self.store.secret("api_keys")[name], username, new,
+                                   internal_host(config, "deluge"))
 
     def _recover(self, job):
         """O servidor desligou com os serviços parados: termina ou desfaz o que estava em andamento."""
@@ -234,19 +286,26 @@ class Installer:
             for step in self.steps:
                 step["status"] = "running"
                 started = time.monotonic()
-                name = step["id"]
-                handler = getattr(self, "step_" + name, None)
-                note = handler(config) if handler else self.step_arr(config, name)
+                note = self._do(config, step["id"])
                 if note:
                     step["note"] = note
                 step["status"] = "done"
                 step["seconds"] = round(time.monotonic() - started)
+            if self.old_passwords:
+                # Sem as novas gravadas no disco, uma queda de energia traria as antigas de volta.
+                system.run(["sync", "-f", config["paths"]["appdata"]], timeout=300, check=False)
             if self.kind == "install":
                 # Com tudo configurado, só o hash da senha e as chaves de API precisam ficar.
-                self.store.set_secret("password_hash", hash_secret(self.store.secret("app_password")))
-                self.store.set_secret("app_password", None)
+                password, hashed = self.store.secret("app_password"), self.store.secret("password_hash")
+                if not check_secret(password, hashed):  # com a mesma senha, o hash continua igual ao dos backups
+                    hashed = hash_secret(password)
+                self.store.set_secrets(password_hash=hashed, app_password=None, old_passwords=None)
                 self.store.set_setup_code(None)
                 self.store.set_phase("done", applied=config, gpu_rebooted=False)
+            elif self.kind == "password":
+                # Uma mudança de configuração que parou antes disto ainda vai precisar da senha.
+                keep = self.store.secret("app_password") if self.store.phase != "done" else None
+                self.store.set_secrets(old_passwords=None, app_password=keep)
         except RebootRequired:
             step["status"] = "reboot"
             self.store.set_phase("reboot", boot_id=boot_id())
@@ -255,6 +314,12 @@ class Installer:
         except Exception as e:  # erro inesperado também precisa chegar à página
             self.log(traceback.format_exc())
             self._failed(step, WizardError("unexpected", 500, detail=f"{type(e).__name__}: {e}"))
+
+    def _do(self, config, name):
+        if self.kind == "password":
+            return self.password_change(config, name, self.old_passwords, self.store.secret("app_password"))()
+        handler = getattr(self, "step_" + name, None)
+        return handler(config) if handler else self.step_arr(config, name)
 
     def _failed(self, step, error):
         step["status"] = "failed"
@@ -360,7 +425,8 @@ class Installer:
             # Parados, os bancos de dados ficam completos no disco.
             self.stream(self.compose_cmd("stop", *STOP), timeout=300)
             saved = backup.save(self.backups, appdata, names, {
-                "config": config, "vpn_env": self.store.secret("vpn_env"), "images": images, "changed": changed})
+                "config": config, "images": images, "changed": changed,
+                **{k: self.store.secret(k) for k in ("vpn_env", "password_hash")}})
             for service, i in images.items():
                 system.run(["docker", "tag", i["id"], self.backup_tag(service, saved)])
         except Exception:
@@ -401,10 +467,14 @@ class Installer:
             raise
         self.use_images(found["images"])
         drop_unnamed(undone)
-        self.store.set_secret("vpn_env", found["vpn_env"])
+        now = self.store.secret("password_hash")
+        then = found.get("password_hash", now)
+        # Os serviços voltam com a senha daquele momento, e o painel volta junto.
+        self.store.set_secrets(vpn_env=found["vpn_env"], password_hash=then, app_password=None, old_passwords=None)
         self.store.set_config(config)
         self.store.set_phase("done", applied=config)
         compose.write(self.opt.stack_dir, *self.build(config))
+        return "old_password" if then != now else None
 
     def step_vpn(self, config):
         self.release_ports(config)
@@ -475,7 +545,7 @@ class Installer:
 
     def step_deluge(self, config):
         deluge.configure(config["ports"]["deluge"], self.store.secret("app_password"),
-                         compose.torrent_port(config))
+                         compose.torrent_port(config), old=self.old_passwords)
 
     def step_arr(self, config, name):
         folders = [libraries(config)[name]]
@@ -506,7 +576,7 @@ class Installer:
         before = self.store.applied and complete(self.store.applied)["audio"]
         jellyfin.configure(config["ports"]["jellyfin"], config["username"], self.store.secret("app_password"),
                            config["language"], libraries(config), config["gpu"], device,
-                           config["audio"] if config["audio"] != before else None)
+                           config["audio"] if config["audio"] != before else None, old=self.old_passwords)
 
     def step_seerr(self, config):
         keys = self.store.secret("api_keys")

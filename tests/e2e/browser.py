@@ -18,7 +18,7 @@ IMAGE = "hwtest-browser"
 PLAYWRIGHT = "1.56.0"
 PORT = 28200
 OLD_SONARR = "lscr.io/linuxserver/sonarr:4.0.15"
-PASSWORD = "uma senha 'dificil' $9"
+PASSWORD, NEW_PASSWORD = "uma senha 'dificil' $9", "outra \"nova\" #2 é\\ñ"
 
 
 def host():
@@ -49,7 +49,7 @@ def host():
             return subprocess.run(["docker", "run", "--rm", "--network", "host", "--ipc", "host", "--user",
                                    f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp", *sum((["-e", f"{k}={v}"] for k, v in env.items()), []),
                                    "-v", f"{HERE}:/e2e:ro", "-v", f"{out}:/out", "-v", f"{box.work}:/work:ro",
-                                   IMAGE, "python3", "/e2e/browser.py"], timeout=400).returncode
+                                   IMAGE, "python3", "/e2e/browser.py"], timeout=600).returncode
         finally:
             box.clean()
 
@@ -228,6 +228,7 @@ def flow(p):
     alerts(p)
     change(p)
     update(p)
+    password(p)
     failed(p)
 
 
@@ -340,12 +341,93 @@ def update(p):
     p.shot("16-backups-celular")
     g.set_viewport_size({"width": 1280, "height": 860})
     p.click("Voltar para este ponto")
+    p.check("não fala de senha, que é a mesma", "A senha" not in g.locator("dialog").inner_text())
     p.shot("17-voltar-pergunta")
     dialog(p, "Voltar para este ponto")
     p.title("Voltando à versão anterior")
     p.installed("Seu media server")
     p.check("avisa que voltou", g.get_by_text("tudo voltou a ser como antes").count() == 1)
     p.shot("18-voltou")
+
+
+def password(p):
+    """Troca a senha pelo celular, entra com a nova e volta a um backup de antes da troca."""
+    g, window = p.g, p.g.locator("dialog")
+    old, new = (window.get_by_label(name) for name in ("Senha atual", "Senha nova"))
+    g.set_viewport_size({"width": 390, "height": 800})
+    p.click("Trocar senha")
+    p.check("o cursor já está na senha atual", old.evaluate("(e) => e === document.activeElement"))
+    p.shot("22-trocar-senha")
+    p.check("a pergunta cabe no celular", window.evaluate("(d) => d.scrollWidth <= d.clientWidth"))
+    for current, chosen, message in (("errada demais", NEW_PASSWORD, "Não confere"), (PASSWORD, "curta", "10 caracteres"),
+                                     (PASSWORD, PASSWORD, "igual à atual")):
+        old.fill(current)
+        new.fill(chosen)
+        g.keyboard.press("Enter")
+        window.get_by_role("alert").filter(has_text=message).wait_for()
+        p.check(f"recusada: {message}", window.get_by_role("alert").count() == 1)
+    p.shot("23-senha-recusada")
+    new.fill(NEW_PASSWORD)
+    dialog(p, "Mostrar")
+    p.check("mostra o que foi digitado", new.get_attribute("type") == "text" and new.input_value() == NEW_PASSWORD)
+    dialog(p, "Ocultar")
+    p.check("e esconde de novo", new.get_attribute("type") == "password")
+    new.press("Enter")
+    p.title("Trocando a senha")
+    p.fits("troca no celular")
+    p.shot("24-trocando")
+    p.installed("Seu media server")
+    p.check("avisa que trocou", g.get_by_text("Senha trocada neste painel e em todos os serviços.").count() == 1)
+    p.shot("25-senha-trocada")
+    p.click("Sair")
+    p.title("Entrar no painel")
+    g.get_by_label("Usuário").fill("teste")
+    g.get_by_label("Senha").fill(PASSWORD)
+    g.keyboard.press("Enter")
+    g.get_by_role("alert").wait_for()
+    g.get_by_label("Senha").fill(NEW_PASSWORD)
+    g.keyboard.press("Enter")
+    p.title("Seu media server")
+    p.check("só a nova entra", True)
+    g.set_viewport_size({"width": 1280, "height": 860})
+    p.click("Voltar para este ponto")
+    p.check("avisa que a senha volta junto", g.locator("dialog").get_by_text("A senha também volta a ser a daquele momento").count() == 1)
+    p.shot("26-voltar-com-a-senha-antiga")
+    dialog(p, "Voltar para este ponto")
+    p.title("Voltando à versão anterior")
+    p.installed("Seu media server")
+    p.check("e que ela voltou", g.get_by_text("A senha voltou a ser a que você usava").count() == 1)
+    unfinished(p)
+
+
+def unfinished(p):
+    """A troca que parou no meio, com respostas inventadas; password.py testa o caso real."""
+    g = p.g
+    g.set_viewport_size({"width": 390, "height": 800})
+    steps = [{"id": n, "status": s} for n, s in (("deluge", "done"), ("sonarr", "done"), ("radarr", "failed"), ("prowlarr", "pending"),
+                                                 ("bazarr", "pending"), ("jellyfin", "pending"))]
+    state = {"phase": "done", "running": False, "kind": "password", "steps": steps, "log": [],
+             "error": {"error": "app_timeout", "params": {"app": "radarr"}}}
+    real = g.request.get(f"http://127.0.0.1:{PORT}/api/panel").json()
+    g.route("**/api/panel", lambda r: r.fulfill(json=real | {"password_pending": True}))
+    g.route("**/api/panel/password/finish", lambda r: r.fulfill(json={"ok": True}))
+    g.route("**/api/install?*", lambda r: r.fulfill(json=state))
+    g.reload()
+    p.title("Seu media server")
+    g.get_by_text("A troca de senha não terminou.").wait_for()
+    p.check("com a troca pela metade, não diz que a senha é uma só", g.get_by_text("a mesma senha deste painel").count() == 0)
+    p.fits("troca pela metade no celular")
+    p.shot("27-troca-pela-metade")
+    p.click("Terminar a troca")
+    p.title("A troca de senha parou")
+    p.check("mostra onde parou", g.locator(".progress .failed").inner_text().startswith("Radarr"), g.locator(".progress").inner_text())
+    p.check("e só ele em vermelho", (g.locator(".unit .led.fail").count(), g.locator(".unit .led.off").count()) == (1, 0))
+    p.shot("28-troca-parou")
+    for route in ("**/api/panel", "**/api/panel/password/finish", "**/api/install?*"):
+        g.unroute(route)
+    p.click("Ir para o painel")
+    p.title("Seu media server")
+    g.set_viewport_size({"width": 1280, "height": 860})
 
 
 def failed(p):

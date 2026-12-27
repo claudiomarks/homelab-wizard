@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 
+from password import Stack
 from run import PASSWORD, USER, Api, Sandbox, pull
 
 from homelab_wizard.apps.arr import Arr
@@ -21,6 +22,8 @@ from homelab_wizard.apps.http import Client
 SONARR = {"lscr.io/linuxserver/sonarr": "4.0.15"}
 # Este Jellyfin leva até um minuto para desligar, então só entra onde a versão dele importa.
 JELLYFIN = {"lscr.io/linuxserver/jellyfin": "10.11.0"}
+NEW_PASSWORD = "outra 'senha' #3"
+WITH_LOGIN = {"painel", "deluge", "sonarr", "radarr", "prowlarr", "jellyfin", "seerr"}
 BROKEN = "hwtest-broken:latest"
 VPN_SERVER = "hwtest-wgserver"  # criado por fake-vpn.sh
 PORT = 28800
@@ -90,6 +93,10 @@ class Scenario:
     def backups(self):
         return self.api("GET", "/api/panel")["backups"]
 
+    def opened_by(self, *passwords):
+        stack = Stack(self.box)
+        return [stack.opened_by(p, WITH_LOGIN) for p in passwords]
+
     def job(self, path, body=None):
         started = time.monotonic()
         r = self.api("POST", path, body)
@@ -133,11 +140,22 @@ class Scenario:
         s = self.job("/api/panel/update")
         check("sem versão nova, não faz outro backup", s["steps"][1].get("note") == "up_to_date" and len(self.backups()) == 1, s)
 
+        change = {"current_password": PASSWORD, "new_password": NEW_PASSWORD}
+        s = self.job("/api/panel/password", change)
+        got = self.opened_by(PASSWORD, NEW_PASSWORD)
+        check("trocou a senha", not s["error"] and got == [set(), WITH_LOGIN], (s["error"], got))
+        check("o painel sabe que o backup tem outra", self.backups()[0]["other_password"])
+
         self.sonarr.post("/tag", {"label": "depois"})
         s = self.job("/api/panel/restore", {"id": saved[0]["id"]})
         back = self.versions()
         check(f"voltou {back}", not s["error"] and back == old, (s["error"], back))
         check("ajustes são os de antes", self.tags() & {"antes", "depois"} == {"antes"}, self.tags())
+        got = self.opened_by(PASSWORD, NEW_PASSWORD)
+        check("a senha também, no painel e nos serviços", s["steps"][0].get("note") == "old_password" and got == [WITH_LOGIN, set()], got)
+        s = self.job("/api/panel/password", change)
+        got = self.opened_by(PASSWORD, NEW_PASSWORD)
+        check("a troca funciona nas versões antigas", not s["error"] and got == [set(), WITH_LOGIN], (s["error"], got))
         left = set(docker("images", "-q", "-f", "dangling=true").split()) - unnamed
         check("a versão desfeita não fica ocupando disco", not left, left)
         check("capas não se perderam", os.path.exists(capa))
@@ -145,7 +163,7 @@ class Scenario:
 
         config = self.api("GET", "/api/system")["config"]
         config["quality"] = "720p"
-        assert "compose" in self.api("PUT", "/api/config", {**config, "current_password": PASSWORD})
+        assert "compose" in self.api("PUT", "/api/config", {**config, "current_password": NEW_PASSWORD})
         self.job("/api/install")
         check("mudar uma opção não atualiza os serviços", self.versions() == old, self.versions())
 

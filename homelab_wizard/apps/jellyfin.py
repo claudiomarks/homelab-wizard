@@ -39,10 +39,38 @@ def wait_ready(api):
     return info["StartupWizardCompleted"]
 
 
-def configure(port, username, password, language, folders, gpu, device, audio=None):
+def _sign_in(api, username, passwords):
+    """Entra com a primeira senha que o Jellyfin aceitar; devolve a sessão e a senha."""
+    for password in passwords:
+        try:
+            session = api.post("/Users/AuthenticateByName", {"Username": username, "Pw": password})
+        except WizardError as e:
+            if e.params.get("http") != "401":
+                raise
+            continue
+        api.headers["Authorization"] = f'{CLIENT}, Token="{session["AccessToken"]}"'
+        return session, password
+    raise WizardError("app_password", 502, app="jellyfin")
+
+
+def _replace(api, session, current, new):
+    if current != new:  # trocar pela mesma também desconectaria os outros aparelhos
+        api.post(f"/Users/Password?userId={session['User']['Id']}", {"CurrentPw": current, "NewPw": new})
+
+
+def password_change(port, username, known, new):
+    """Confere que uma das senhas abre o Jellyfin e devolve a função que a troca."""
+    api = Client("jellyfin", port, headers={"Authorization": CLIENT})
+    wait_ready(api)
+    session, current = _sign_in(api, username, known)
+    return lambda: _replace(api, session, current, new)
+
+
+def configure(port, username, password, language, folders, gpu, device, audio=None, old=()):
     """`folders`: {serviço: caminho no container} das bibliotecas a criar.
 
     `audio`: None mantém as preferências de áudio e legenda que a pessoa já tem no Jellyfin.
+    `old`: senhas que ele ainda pode ter, se uma troca parou no meio.
     """
     api = Client("jellyfin", port, headers={"Authorization": CLIENT})
     if not wait_ready(api):
@@ -53,13 +81,8 @@ def configure(port, username, password, language, folders, gpu, device, audio=No
         api.post("/Startup/User", {"Name": username, "Password": password})
         api.post("/Startup/RemoteAccess", {"EnableRemoteAccess": True})
         api.post("/Startup/Complete")
-    try:
-        session = api.post("/Users/AuthenticateByName", {"Username": username, "Pw": password})
-    except WizardError as e:
-        if e.params.get("http") == "401":
-            raise WizardError("app_password", 502, app="jellyfin")
-        raise
-    api.headers["Authorization"] = f'{CLIENT}, Token="{session["AccessToken"]}"'
+    session, current = _sign_in(api, username, [password, *old])
+    _replace(api, session, current, password)
 
     if audio:
         spoken = LANGUAGES[language]

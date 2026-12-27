@@ -89,3 +89,7 @@ class Auth:
     def logout(self, token):
         with self.lock:
             self.sessions.pop(token, None)
+
+    def logout_others(self, token):
+        with self.lock:
+            self.sessions = {t: e for t, e in self.sessions.items() if t == token}

@@ -12,6 +12,7 @@ CATEGORY_FIELD = {"sonarr": "tvCategory", "sonarr_anime": "tvCategory", "radarr"
                   "lidarr": "musicCategory"}
 LABEL = {"sonarr": "Sonarr", "sonarr_anime": "Sonarr Animes", "radarr": "Radarr", "lidarr": "Lidarr"}
 FLARE_TAG = "flaresolverr"
+FORMS = {"authenticationMethod": "forms", "authenticationRequired": "enabled"}
 ANY = -1  # "qualquer idioma", no perfil do Radarr
 
 
@@ -38,10 +39,10 @@ class Arr(Client):
             return self.put(f"/{resource}/{item['id']}", item)
         return self.post(f"/{resource}", item)
 
-    def set_login(self, username, password):
+    def set_login(self, username, password, **method):
+        """Sem `method`, fica o tipo de login que a pessoa tiver escolhido no app."""
         host = self.get("/config/host")
-        host.update(authenticationMethod="forms", authenticationRequired="enabled", username=username,
-                    password=password, passwordConfirmation=password)
+        host.update(method, username=username, password=password, passwordConfirmation=password)
         self.put(f"/config/host/{host['id']}", host)
 
 
@@ -141,7 +142,23 @@ def configure(name, port, key, folders, quality, audio, language, deluge, userna
         app.post("/rootfolder", body)
     app.upsert("downloadclient", "Deluge", "Deluge", enable=True, fields={
         "host": deluge, "port": 8112, "password": password, CATEGORY_FIELD[name]: name.replace("_", "-")})
-    app.set_login(username, password)
+    app.set_login(username, password, **FORMS)
+
+
+def password_change(name, port, key, username, new, deluge):
+    """Confere que o app responde e devolve a função que troca a senha dele e a que ele usa no Deluge."""
+    app = wait_ready(name, port, key)
+
+    def change():
+        for client in app.get("/downloadclient"):
+            fields = {f["name"]: f for f in client["fields"]}
+            # O nosso, mesmo que a pessoa tenha mudado o nome ou o endereço dele.
+            if client["implementation"] == "Deluge" and (client["name"] == "Deluge" or fields["host"].get("value") == deluge):
+                fields["password"]["value"] = new
+                # Sem `forceSave`, um problema que não é da senha deixaria a troca pela metade.
+                app.put(f"/downloadclient/{client['id']}?forceSave=true", client)
+        app.set_login(username, new)
+    return change
 
 
 def flare_tag(prowlarr):
@@ -163,7 +180,7 @@ def configure_prowlarr(port, key, url, flare_url, targets, username, password):
         # Serviço opcional desligado: sem isso o Prowlarr ficaria acusando erro.
         if old["name"] in LABEL.values() and old["name"] not in [LABEL[n] for n in targets]:
             app.request("DELETE", f"/applications/{old['id']}")
-    app.set_login(username, password)
+    app.set_login(username, password, **FORMS)
 
 
 def _adult_only(indexer):

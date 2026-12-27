@@ -101,13 +101,14 @@ export function asyncButton(label, busyLabel, action, onerror, kind = "") {
   return b;
 }
 
-// Pergunta antes de uma ação com efeito; `action` só roda se a pessoa confirmar.
-export function confirm(title, text, label, action) {
+// Pergunta antes de uma ação com efeito; `action` só roda se a pessoa confirmar. `content`: parágrafos e campos.
+export function confirm(title, content, label, action) {
   const problem = el("div");
-  const dialog = el("dialog", { "aria-label": title, onclose: () => dialog.remove() }, el("div", { class: "stack" },
-    el("h2", {}, title), text.map((p) => el("p", {}, p)), problem,
-    el("div", { class: "actions" }, asyncButton(label, t("confirm.busy"), async () => { await action(); dialog.close(); }, (n) => problem.replaceChildren(n)),
-      button(t("confirm.cancel"), () => dialog.close(), "quiet"))));
+  const go = asyncButton(label, t("confirm.busy"), async () => { await action(); dialog.close(); }, (n) => problem.replaceChildren(n));
+  go.type = "submit"; // Enter em um campo vale como o botão
+  const dialog = el("dialog", { "aria-label": title, onclose: () => dialog.remove() }, el("form", { class: "stack", onsubmit: (e) => e.preventDefault() },
+    el("h2", {}, title), content.map((c) => (c instanceof Node ? c : el("p", {}, c))), problem,
+    el("div", { class: "actions" }, go, button(t("confirm.cancel"), () => dialog.close(), "quiet"))));
   document.body.append(dialog);
   dialog.showModal();
 }
@@ -118,4 +119,17 @@ export function field(label, input, hint) {
   const hintNode = hint && el("span", { class: "hint", id: `${id}h` }, hint);
   if (hintNode) input.setAttribute("aria-describedby", `${id}h`);
   return el("div", { class: "field" }, el("label", { for: id }, label), input, hintNode);
+}
+
+// Campo de senha com um botão que mostra o que foi digitado.
+export function passwordField(label, input, hint) {
+  const whole = field(label, input, hint);
+  const toggle = button(t("account.show"), () => {
+    input.type = input.type === "password" ? "text" : "password";
+    toggle.textContent = t(input.type === "password" ? "account.show" : "account.hide");
+  }, "quiet");
+  const row = el("div", { class: "with-button" });
+  input.replaceWith(row);
+  row.append(input, toggle);
+  return whole;
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Confere, app por app, o que uma instalação de teste realmente deixou configurado."""
+"""Confere, app por app, o que uma instalação de teste realmente deixou configurado. Uso: verify.py [projeto] [senha]"""
 import json
 import os
 import subprocess
@@ -20,6 +20,7 @@ from homelab_wizard.errors import WizardError  # noqa: E402
 from run import PASSWORD, USER  # noqa: E402
 
 project = sys.argv[1] if len(sys.argv) > 1 else "hwtest"
+PASSWORD = sys.argv[2] if len(sys.argv) > 2 else PASSWORD
 work = os.path.expanduser(f"~/.cache/homelab-wizard-e2e/{project}")
 state = json.load(open(f"{work}/state/state.json"))
 stored = json.load(open(f"{work}/state/secrets.json"))
@@ -50,7 +51,7 @@ def rejects(call):
         return e.params.get("http") in ("401", "403")
 
 
-check("fase concluída, senha em texto apagada", state["phase"] == "done" and "app_password" not in stored)
+check("fase concluída, senha em texto apagada", state["phase"] == "done" and stored.keys() <= {"api_keys", "password_hash", "vpn_env"})
 check(".env e segredos só para o dono", all(os.stat(p).st_mode & 0o077 == 0 for p in (
     f"{work}/stack/.env", f"{work}/state/secrets.json", f"{work}/state/state.json")))
 
@@ -147,7 +148,10 @@ if config["services"]["bazarr"]:
     status = b.get("/system/status")["data"]
     check("Bazarr: vê Sonarr e Radarr", bool(status["sonarr_version"]) and bool(status["radarr_version"]), status)
     check("Bazarr: perfil de idiomas", len(b.get("/system/languages/profiles")) == 1)
-    check("Bazarr: exige login", rejects(lambda: Client("bazarr", ports["bazarr"], "/api").get("/system/status")))
+    page = Client("bazarr", ports["bazarr"], "/api")
+    enter = lambda password: page.post("/system/account?action=login", form={"username": USER, "password": password})  # noqa: E731
+    check("Bazarr: exige login", rejects(lambda: page.get("/system/status")))
+    check("Bazarr: login pela página", not rejects(lambda: enter(PASSWORD)) and rejects(lambda: enter("errada")))
 
 token = uuid.uuid4().hex
 r = sh("radarr", "sh", "-c", f"echo x > /data/torrents/complete/{token} && ln /data/torrents/complete/{token} "

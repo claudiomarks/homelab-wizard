@@ -110,7 +110,7 @@ class Ntfy:
 class Sandbox:
     """Assistente de teste com projeto Docker, portas e pastas próprios."""
 
-    setup = ""  # código que roda antes do assistente, para trocar uma constante em `alerts`
+    setup = ""  # código que roda antes do assistente, para trocar uma constante ou provocar uma falha
 
     def __init__(self, project, base_port):
         self.project, self.port = project, base_port
@@ -175,7 +175,7 @@ class Sandbox:
         with socket.socket() as probe:
             if probe.connect_ex(("127.0.0.1", self.port)) == 0:
                 raise SystemExit(f"a porta {self.port} já está em uso; o teste falaria com outro programa")
-        start = ["-c", f"from homelab_wizard import __main__, alerts; {self.setup}; __main__.main()"] if self.setup else ["-m", "homelab_wizard"]
+        start = ["-c", f"from homelab_wizard import __main__, alerts\n{self.setup}\n__main__.main()"] if self.setup else ["-m", "homelab_wizard"]
         self.server = subprocess.Popen(
             [sys.executable, *start, "serve", "--state-dir", f"{self.work}/state", "--stack-dir", f"{self.work}/stack", "--project", self.project, "--port",
              str(self.port), "--host", "127.0.0.1", "--uid", str(os.getuid()), "--gid", str(os.getgid())],
