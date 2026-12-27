@@ -14,6 +14,7 @@ from homelab_wizard.apps.bazarr import read_key  # noqa: E402
 from homelab_wizard.apps.deluge import Deluge  # noqa: E402
 from homelab_wizard.apps.http import Client  # noqa: E402
 from homelab_wizard.apps.jellyfin import CLIENT  # noqa: E402
+from homelab_wizard.catalog import QUALITIES  # noqa: E402
 from homelab_wizard.errors import WizardError  # noqa: E402
 from run import PASSWORD, USER  # noqa: E402
 
@@ -72,6 +73,8 @@ for name in arrs + ["prowlarr"]:
         app.post("/downloadclient/test", client | {"fields": [
             f | {"value": PASSWORD} if f["name"] == "password" else f for f in client["fields"]]})
         check(f"{name}: fala com o Deluge", True)
+        profile = next((p for p in app.get("/qualityprofile") if p["name"] == QUALITIES[config["quality"]]["profile"]), None)
+        check(f"{name}: perfil de qualidade", name == "lidarr" or profile and profile["upgradeAllowed"], config["quality"])
         check(f"{name}: pasta raiz acessível", all(r["accessible"] for r in app.get("/rootfolder")))
 labels = d.rpc("label.get_labels")
 print("       labels no Deluge:", labels)
@@ -101,6 +104,8 @@ check("Seerr: inicializado e em português", e.get("/settings/public")["initiali
       and e.get("/settings/main")["locale"] == "pt-BR")
 check("Seerr: Radarr e Sonarr", len(e.get("/settings/radarr")) == 1
       and len(e.get("/settings/sonarr")) == 1 + ("sonarr_anime" in arrs))
+check("Seerr: pede na qualidade escolhida", all(x["activeProfileName"] == QUALITIES[config["quality"]]["profile"]
+                                               for k in ("radarr", "sonarr") for x in e.get(f"/settings/{k}")))
 check("Seerr: bibliotecas ligadas", all(l["enabled"] for l in e.get("/settings/jellyfin/library")))
 
 if config["services"]["bazarr"]:

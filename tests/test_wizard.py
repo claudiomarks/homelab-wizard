@@ -15,7 +15,9 @@ from unittest import mock
 import yaml
 
 from homelab_wizard import compose, installer, server, settings, system, vpn
+from homelab_wizard.apps import arr
 from homelab_wizard.auth import Auth, hash_secret, new_setup_code, normalize_code
+from homelab_wizard.catalog import QUALITIES, WIREGUARD_NEEDS
 from homelab_wizard.errors import WizardError
 from homelab_wizard.state import DEFAULT_CONFIG, Store, merge
 
@@ -64,6 +66,57 @@ class VpnTest(Case):
         self.fails("vpn_credentials_invalid", vpn.provider_env,
                    {"provider": "protonvpn", "type": "openvpn"}, {"user": "u", "password": "a'\nX=1"})
         self.fails("vpn_provider_invalid", vpn.provider_env, {"provider": "mullvad", "type": "openvpn"}, {})
+
+    def test_provider_wireguard_needs(self):
+        def env(provider, **given):
+            return vpn.provider_env({"provider": provider, "type": "wireguard"}, {"private_key": KEY, **given})
+        self.assertNotIn("WIREGUARD_ADDRESSES", env("nordvpn"))
+        self.fails("vpn_address_invalid", env, "mullvad")
+        for provider in WIREGUARD_NEEDS:
+            env(provider, addresses="10.64.0.2/32", preshared_key=KEY)
+        self.fails("vpn_key_invalid", env, "airvpn", addresses="10.64.0.2/32")
+
+    def test_refused_settings_are_explained(self):
+        log = "2026-12-27T10:00:00Z INFO ok\n2026-12-27T10:00:01Z \x1b[31mERROR\x1b[0m VPN settings: country is not valid\n"
+        e = installer.vpn_error("exited", log)
+        self.assertEqual((e.code, e.params["detail"]), ("vpn_rejected", "VPN settings: country is not valid"))
+        self.assertEqual(installer.vpn_error("unhealthy", log).code, "vpn_failed")
+
+
+class QualityTest(Case):
+    @staticmethod
+    def schema():
+        """Recorte do que Sonarr e Radarr devolvem, com as particularidades de cada um."""
+        def one(id, name, source, resolution, modifier=None):
+            return {"quality": {"id": id, "name": name, "source": source, "resolution": resolution,
+                                "modifier": modifier}, "items": [], "allowed": False}
+
+        def group(id, resolution):
+            return {"id": id, "name": f"WEB {resolution}p", "allowed": False,
+                    "items": [one(id + 100, f"WEBDL-{resolution}p", "web", resolution)]}
+        return [one(25, "CAM", "cam", 0, "none"), one(28, "DVDSCR", "dvd", 480, "screener"),
+                one(2, "DVD", "dvd", 0, "none"), group(1000, 480), one(4, "HDTV-720p", "tv", 720),
+                one(9, "HDTV-1080p", "tv", 1080), one(10, "Raw-HD", "televisionRaw", 1080), group(1001, 720),
+                group(1002, 1080), one(7, "Bluray-1080p", "bluray", 1080, "none"),
+                one(30, "Remux-1080p", "bluray", 1080, "remux"), group(1003, 2160)]
+
+    def test_profiles(self):
+        expected = {"720p": (["DVD", "WEB 480p", "HDTV-720p", "WEB 720p"], 1001),
+                    "1080p": (["HDTV-720p", "WEB 720p", "HDTV-1080p", "WEB 1080p", "Bluray-1080p"], 1002),
+                    "2160p": (["HDTV-1080p", "WEB 1080p", "Bluray-1080p", "WEB 2160p"], 1003)}
+        for quality, (names, cutoff) in expected.items():
+            items, end = arr.profile_items(self.schema(), QUALITIES[quality]["accept"])
+            self.assertEqual([(i.get("quality") or i)["name"] for i in items if i["allowed"]], names)
+            self.assertEqual((end, len(items)), (cutoff, len(self.schema())))
+
+    def test_defaults_and_old_installs(self):
+        self.assertEqual(DEFAULT_CONFIG["quality"], "1080p")
+        self.assertFalse(DEFAULT_CONFIG["services"]["sonarr_anime"])
+        with tempfile.TemporaryDirectory() as d:
+            store = Store(d)
+            store.set_config({"services": {"sonarr_anime": True}})  # instalado antes de existir a escolha
+            again = Store(d).config
+            self.assertEqual((again["quality"], again["services"]["sonarr_anime"]), ("1080p", True))
 
 
 class ComposeTest(Case):
@@ -333,7 +386,7 @@ class TextsTest(Case):
                                                                            "port_busy", "port_repeated"}
         self.assertEqual([c for c in codes if "error." + c not in texts], [])
         script = "".join(f.read_text() for f in (root / "web").glob("*.js"))
-        self.assertEqual([k for k in set(re.findall(r'\bt\("([^"$]+)"', script)) if k not in texts], [])
+        self.assertEqual([k for k in set(re.findall(r'\bt\("([^"$]+)"', script)) | {"quality." + q + s for q in QUALITIES for s in ("", "_hint")} if k not in texts], [])
 
 
 if __name__ == "__main__":

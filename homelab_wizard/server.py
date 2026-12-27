@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__, compose, installer, settings, system
 from .apps import arr
-from .catalog import DEFAULT_PORTS, SERVICES, VPN_PROVIDERS, enabled_services
+from .catalog import DEFAULT_PORTS, QUALITIES, SERVICES, VPN_PROVIDERS, WIREGUARD_NEEDS, enabled_services
 from .errors import WizardError
 from .state import merge
 
@@ -68,6 +68,7 @@ class App:
                 "config": config, "has_vpn": bool(self.store.secret("vpn_env")),
                 "has_password": bool(self.store.secret("app_password")),
                 "applied": self.store.applied is not None, "providers": VPN_PROVIDERS,
+                "wireguard_needs": WIREGUARD_NEEDS, "qualities": list(QUALITIES),
                 "services": {n: {"optional": bool(s.get("optional")), "port": s["host_port"],
                                  "vpn": bool(s.get("vpn"))} for n, s in SERVICES.items()}}
 

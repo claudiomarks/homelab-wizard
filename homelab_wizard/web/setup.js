@@ -4,6 +4,8 @@ import { api, asyncButton, button, el, explain, field, note, serviceName, size, 
 import { rack } from "./rack.js";
 
 const DRAFT = "homelab-wizard-draft";
+// Tamanho típico de um filme de duas horas, no meio da faixa que o texto informa.
+const MOVIE_SIZE = { "720p": 4e9, "1080p": 9e9, "2160p": 27e9 };
 const GPU_NAMES = { nvidia: "NVIDIA", intel: "Intel", amd: "AMD" };
 
 export function setup(root, system, { onInstall, onCancel }) {
@@ -24,7 +26,7 @@ export function setup(root, system, { onInstall, onCancel }) {
     { id: "media", draw: drawMedia, leave: leaveMedia },
     { id: "services", draw: drawServices, leave: leaveServices },
     { id: "vpn", draw: drawVpn, leave: leaveVpn },
-    { id: "gpu", draw: drawGpu },
+    { id: "video", draw: drawVideo },
     { id: "account", draw: drawAccount, leave: leaveAccount },
     { id: "review", draw: drawReview },
   ];
@@ -57,7 +59,11 @@ export function setup(root, system, { onInstall, onCancel }) {
     const problem = el("div", { class: "problem" });
     const fail = (n) => { problem.replaceChildren(n); n.scrollIntoView({ block: "nearest" }); };
     const heading = el("h1", { tabindex: "-1" }, t(`${step.id}.title`));
-    const next = step.id !== "review" && asyncButton(t("next"), t("checking"), async () => {
+    const next = step.id === "review" ? asyncButton(t(editing ? "review.apply" : "review.install"), t("review.starting"), async () => {
+      await api("POST", "/api/install");
+      sessionStorage.removeItem(DRAFT);
+      onInstall();
+    }, fail) : asyncButton(t("next"), t("checking"), async () => {
       problem.replaceChildren();
       const message = step.leave && await step.leave();
       if (message) return fail(note("bad", ...[message].flat()));
@@ -186,15 +192,19 @@ export function setup(root, system, { onInstall, onCancel }) {
       return el("span", { class: "number" }, input);
     };
     const text = (id) => el("span", { class: "text" }, el("strong", {}, serviceName(id)), el("span", { class: "hint" }, t(`about.${id}`)));
+    // O Seerr não escolhe sozinho entre dois Sonarr.
+    const animeNote = el("div");
+    const anime = () => animeNote.replaceChildren(...(config.services.sonarr_anime ? [note("plain", t("services.anime_note"))] : []));
+    anime();
     return [
       el("section", { class: "stack" }, el("h2", {}, t("services.base")),
         el("div", { class: "choices" }, all.filter(([, s]) => !s.optional).map(([id]) => el("div", { class: "choice" }, text(id), port(id))))),
       el("section", { class: "stack" }, el("h2", {}, t("services.optional")),
         el("div", { class: "choices" }, all.filter(([, s]) => s.optional).map(([id]) => {
-          const box = el("input", { type: "checkbox", id: `s-${id}`, checked: config.services[id], onchange: () => { config.services[id] = box.checked; refreshRack(); } });
+          const box = el("input", { type: "checkbox", id: `s-${id}`, checked: config.services[id], onchange: () => { config.services[id] = box.checked; anime(); refreshRack(); } });
           const label = el("label", { for: `s-${id}`, class: "text" }, ...text(id).childNodes);
           return el("div", { class: "choice" }, box, label, port(id));
-        }))),
+        })), animeNote),
       el("details", {}, el("summary", {}, t("services.torrent_summary")),
         el("div", { class: "choices" }, el("div", { class: "choice" }, text("torrent"), port("torrent")))),
       el("p", { class: "hint" }, t("services.ports_hint")),
@@ -268,6 +278,7 @@ export function setup(root, system, { onInstall, onCancel }) {
       if (!names.includes(v.provider)) v.provider = names[0];
       const kinds = system.providers[v.provider];
       if (!kinds.includes(v.type)) v.type = kinds.includes("wireguard") ? "wireguard" : kinds[0];
+      const needs = system.wireguard_needs[v.provider] || [];
       delete secret.vpn.conf;
       const provider = el("select", { onchange: (e) => { v.provider = e.target.value; secret.vpn = {}; draw(); } },
         names.map((n) => el("option", { value: n }, t(`provider.${n}`))));
@@ -279,8 +290,9 @@ export function setup(root, system, { onInstall, onCancel }) {
       countries.addEventListener("input", () => { v.countries = countries.value; });
       return [field(t("vpn.provider_name"), provider), field(t("vpn.protocol"), type),
         ...(v.type === "wireguard"
-          ? [field(t("vpn.private_key"), bound("private_key", "password")), field(t("vpn.addresses"), bound("addresses"), t("vpn.addresses_hint")),
-            v.provider === "airvpn" && field(t("vpn.preshared_key"), bound("preshared_key", "password"))]
+          ? [field(t("vpn.private_key"), bound("private_key", "password")),
+            needs.includes("preshared_key") && field(t("vpn.preshared_key"), bound("preshared_key", "password")),
+            needs.includes("addresses") && field(t("vpn.addresses"), bound("addresses"), t("vpn.addresses_hint"))]
           : [field(t("vpn.user"), bound("user"), t("vpn.user_hint")), field(t("vpn.password"), bound("password", "password"))]),
         field(t("vpn.countries"), countries, t("vpn.countries_hint"))].filter(Boolean);
     }
@@ -293,9 +305,30 @@ export function setup(root, system, { onInstall, onCancel }) {
     if (config.vpn.enabled && !system.has_vpn && !Object.values(secret.vpn).some(Boolean)) return t("error.vpn_missing");
   }
 
-  // ------------------------------------------------------------ placa de vídeo
+  // ------------------------------------------------------------ vídeo
 
-  function drawGpu() {
+  function drawVideo() {
+    const facts = el("div", { class: "stack" });
+    const update = () => {
+      const count = storage && Math.floor(storage.data.free / MOVIE_SIZE[config.quality]);
+      facts.replaceChildren(...[
+        storage && note(count < 20 ? "" : "plain", t(count < 5 ? "quality.tight" : "quality.room", { size: size(storage.data.free), count: count.toLocaleString(document.documentElement.lang) })),
+        config.quality === "2160p" && config.gpu === "none" && note("", t("quality.4k_cpu")),
+        editing && note("plain", t("quality.editing")),
+      ].filter(Boolean));
+    };
+    const gpu = drawGpu(update);
+    update();
+    return [
+      el("div", { class: "choices" }, system.qualities.map((q) => el("label", { class: "choice" },
+        el("input", { type: "radio", name: "quality", checked: config.quality === q, onchange: () => { config.quality = q; update(); } }),
+        el("span", { class: "text" }, el("strong", {}, t(`quality.${q}`)), el("span", { class: "hint" }, t(`quality.${q}_hint`)))))),
+      facts,
+      el("section", { class: "stack" }, el("h2", {}, t("gpu.title")), el("p", {}, t("gpu.intro")), gpu),
+    ];
+  }
+
+  function drawGpu(changed) {
     const warn = el("div");
     const vendors = [...new Map(system.gpus.map((g) => [g.vendor, g])).values()];
     const update = () => {
@@ -304,7 +337,7 @@ export function setup(root, system, { onInstall, onCancel }) {
     };
     if (config.gpu !== "none" && !vendors.some((g) => g.vendor === config.gpu)) config.gpu = "none";
     const option = (value, name, hint) => el("label", { class: "choice" },
-      el("input", { type: "radio", name: "gpu", checked: config.gpu === value, onchange: () => { config.gpu = value; update(); } }),
+      el("input", { type: "radio", name: "gpu", checked: config.gpu === value, onchange: () => { config.gpu = value; update(); changed(); } }),
       el("span", { class: "text" }, el("strong", {}, name), el("span", { class: "hint" }, hint)));
     update();
     return [!vendors.length && note("plain", t("gpu.not_found")),
@@ -351,20 +384,15 @@ export function setup(root, system, { onInstall, onCancel }) {
 
   // ------------------------------------------------------------ revisão
 
-  function drawReview(fail) {
+  function drawReview() {
     const on = Object.entries(system.services).filter(([id, s]) => !s.optional || config.services[id]).map(([id]) => serviceName(id));
-    const rows = [["media", config.paths.data], ["services", on.join(", ")],
-      ["vpn", config.vpn.enabled ? t(config.vpn.mode === "file" ? "review.vpn_file" : "review.vpn_provider", { name: t(`provider.${config.vpn.provider}`) }) : t("vpn.none")],
-      ["gpu", GPU_NAMES[config.gpu] || t("gpu.none")], ["account", config.username]];
-    const jump = { media: 1, services: 2, vpn: 3, gpu: 4, account: 5 };
+    const rows = [["step.media", config.paths.data], ["step.services", on.join(", ")],
+      ["step.vpn", config.vpn.enabled ? t(config.vpn.mode === "file" ? "review.vpn_file" : "review.vpn_provider", { name: t(`provider.${config.vpn.provider}`) }) : t("vpn.none")],
+      ["review.quality", t(`quality.${config.quality}`)], ["gpu.title", GPU_NAMES[config.gpu] || t("gpu.none")], ["step.account", config.username]];
     return [
-      el("dl", { class: "summary" }, rows.map(([id, value]) => [el("dt", {}, t(`step.${id}`)), el("dd", {}, value)])),
+      el("dl", { class: "summary" }, rows.map(([label, value]) => [el("dt", {}, t(label)), el("dd", {}, value)])),
       el("details", {}, el("summary", {}, t("review.compose")), el("pre", { class: "code", tabindex: "0" }, preview)),
-      el("div", { class: "actions" }, asyncButton(t(editing ? "review.apply" : "review.install"), t("review.starting"), async () => {
-        await api("POST", "/api/install");
-        sessionStorage.removeItem(DRAFT);
-        onInstall();
-      }, fail), el("span", { class: "hint" }, t("review.time"))),
+      el("p", { class: "hint" }, t("review.time")),
     ];
   }
 

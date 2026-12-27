@@ -18,13 +18,15 @@ Testes com Docker de verdade, quando a mudança afeta compose, apps, VPN ou `ins
 tests/e2e/fake-vpn.sh up /caminho/wg.conf
 python3 tests/e2e/run.py --vpn /caminho/wg.conf --keep && python3 tests/e2e/verify.py
 python3 tests/e2e/run.py --clean && tests/e2e/fake-vpn.sh down
-tests/e2e/install-in-container.sh 24.04      # e 22.04
+tests/e2e/install-in-container.sh 24.04      # e 22.04, 26.04
+python3 tests/e2e/browser.py /caminho/telas --vpn /caminho/wg.conf   # página inteira em um navegador
+python3 tests/e2e/providers.py               # ao mexer em provedores ou credenciais de VPN
 ```
 
 ## Mapa
 
 - `install.sh`: instala Docker, copia o app para `/opt/homelab-wizard` e cria o serviço systemd (root).
-- `homelab_wizard/catalog.py`: serviços, imagens, portas e provedores de VPN. Comece por aqui para adicionar um serviço.
+- `homelab_wizard/catalog.py`: serviços, imagens, portas, qualidades e provedores de VPN. Comece por aqui para adicionar um serviço.
 - `compose.py`: gera `compose.yaml` e `.env`. `installer.py`: etapas da instalação. `settings.py`: valida o que vem da página.
 - `system.py`: discos, pastas, portas e GPU. `vpn.py`: lê o `.conf` do WireGuard.
 - `server.py`: HTTP e rotas. `auth.py`: código, senha e sessões. `state.py`: estado em `/var/lib/homelab-wizard`.
@@ -47,6 +49,10 @@ tests/e2e/install-in-container.sh 24.04      # e 22.04
 
 - Com VPN, Deluge, Prowlarr e FlareSolverr usam `network_mode: service:gluetun`. Os outros containers os acham em `gluetun:<porta>`, e as portas são publicadas pelo gluetun.
 - Ligar ou desligar a VPN, ou trocar portas entre serviços, muda o dono de uma porta. O Docker recusa a troca a quente; por isso existe `release_ports()`.
+- Cada qualidade tem um perfil próprio no Sonarr e no Radarr. Não edite um perfil existente ao mudar a escolha: os títulos presos a ele seriam baixados de novo.
+- A ordem e os nomes das qualidades diferem entre Sonarr e Radarr (o Radarr não informa a resolução do DVD). Monte o perfil a partir de `/qualityprofile/schema`.
+- O Seerr nunca escolhe entre dois Sonarr: pedidos de anime vão para o servidor padrão.
+- O gluetun termina quando recusa a configuração; `vpn_error()` mostra o motivo que ele deu.
 - O Deluge só aceita labels com `a-z`, `0-9` e `-`: `sonarr_anime` vira `sonarr-anime`.
 - A página do Deluge só reconecta ao daemon após reiniciar se `default_daemon` estiver definido.
 - O Seerr recusa `POST /settings/main` com campos somente leitura: envie só o que muda.
@@ -56,4 +62,4 @@ tests/e2e/install-in-container.sh 24.04      # e 22.04
 
 ## Sem cobertura de teste
 
-Instalação do driver NVIDIA com reinício, montagem de disco físico, aceleração Intel e AMD, provedores de VPN reais e ARM. Diga isso ao mudar essas partes.
+Instalação do driver NVIDIA com reinício, montagem de disco físico, aceleração Intel e AMD, conexão com provedores de VPN reais, Watchtower em uso e ARM. Diga isso ao mudar essas partes.

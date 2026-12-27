@@ -1,3 +1,4 @@
+from ..catalog import QUALITIES
 from ..errors import WizardError
 from .arr import Arr
 from .http import Client
@@ -5,15 +6,15 @@ from .http import Client
 JELLYFIN = 2  # MediaServerType.JELLYFIN
 
 
-def _target(name, key, folder, port, external):
+def _target(name, quality, key, folder, port, external):
     profiles = Arr(name, external, key).get("/qualityprofile")
-    profile = next((p for p in profiles if p["name"] == "HD-1080p"), profiles[0])
+    profile = next((p for p in profiles if p["name"] == QUALITIES[quality]["profile"]), profiles[0])
     return {"hostname": name, "port": port, "apiKey": key, "useSsl": False, "baseUrl": "",
             "activeProfileId": profile["id"], "activeProfileName": profile["name"], "activeDirectory": folder,
             "is4k": False, "tags": [], "syncEnabled": True, "preventSearch": False}
 
 
-def configure(port, username, password, language, arrs):
+def configure(port, username, password, language, quality, arrs):
     """`arrs`: {nome: (chave, pasta, porta interna, porta publicada)}."""
     api = Client("seerr", port, "/api/v1")
     public = api.wait("/settings/public")
@@ -35,7 +36,7 @@ def configure(port, username, password, language, arrs):
             if current:
                 api.request("DELETE", f"/settings/{kind}/{current['id']}")
             continue
-        body = {"name": label, "isDefault": name != "sonarr_anime", **_target(name, *arrs[name])}
+        body = {"name": label, "isDefault": name != "sonarr_anime", **_target(name, quality, *arrs[name])}
         if kind == "radarr":
             body["minimumAvailability"] = "released"
         else:

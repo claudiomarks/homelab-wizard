@@ -4,7 +4,7 @@ import os
 import re
 
 from . import system, vpn
-from .catalog import DEFAULT_PORTS, OPTIONAL, enabled_services
+from .catalog import DEFAULT_PORTS, OPTIONAL, QUALITIES, enabled_services
 from .errors import WizardError
 from .state import merge
 
@@ -71,6 +71,8 @@ def apply(store, body):
     new["timezone"] = zone
     if body.get("gpu") in ("none", "nvidia", "intel", "amd"):
         new["gpu"] = body["gpu"]
+    if body.get("quality") in QUALITIES:
+        new["quality"] = body["quality"]
     new["paths"] = {k: system.clean_path(new["paths"].get(k)) for k in ("data", "appdata")}
     system.check_storage(**new["paths"])
     if store.applied and new["paths"]["appdata"] != store.applied["paths"]["appdata"]:

@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Percorre a página em um navegador de verdade, da primeira pergunta ao painel.
+
+Uso: browser.py <pasta das capturas> [--vpn arquivo.conf] [--gpu]
+O navegador roda em um container; as imagens das telas ficam na pasta indicada.
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+IMAGE = "hwtest-browser"
+PLAYWRIGHT = "1.56.0"
+PORT = 28200
+PASSWORD = "uma senha 'dificil' $9"
+
+
+def host():
+    from run import Sandbox
+    p = argparse.ArgumentParser()
+    p.add_argument("out")
+    p.add_argument("--vpn")
+    p.add_argument("--gpu", action="store_true", help="escolhe a placa NVIDIA; sem isso usa o processador")
+    a = p.parse_args()
+    out = os.path.abspath(a.out)
+    os.makedirs(out, exist_ok=True)
+    subprocess.run(["docker", "build", "-q", "-t", IMAGE, "-"], check=True, stdout=subprocess.DEVNULL, text=True,
+                   input=f"FROM mcr.microsoft.com/playwright/python:v{PLAYWRIGHT}-noble\n"
+                         f"RUN pip install -q --break-system-packages playwright=={PLAYWRIGHT}\n")
+    box = Sandbox("hwui", PORT)
+    try:
+        env = {"CODE": box.start(), "WORK": box.work, "GPU": "1" if a.gpu else ""}
+        if a.vpn:
+            shutil.copy(a.vpn, f"{box.work}/wg.conf")
+        return subprocess.run(["docker", "run", "--rm", "--network", "host", "--ipc", "host", "--user",
+                               f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp", *sum((["-e", f"{k}={v}"] for k, v in env.items()), []),
+                               "-v", f"{HERE}:/e2e:ro", "-v", f"{out}:/out", "-v", f"{box.work}:/work:ro",
+                               IMAGE, "python3", "/e2e/browser.py"], timeout=280).returncode
+    finally:
+        box.clean()
+
+
+class Page:
+    def __init__(self, playwright):
+        self.errors, self.failures = [], 0
+        browser = playwright.chromium.launch()
+        self.g = browser.new_context(viewport={"width": 1280, "height": 860}, locale="pt-BR").new_page()
+        self.g.set_default_timeout(15000)
+        self.g.on("console", lambda m: self.errors.append(m.text) if m.type in ("error", "warning") else None)
+        self.g.on("pageerror", lambda e: self.errors.append(str(e)))
+        self.g.goto(f"http://127.0.0.1:{PORT}/")
+
+    def check(self, name, ok, detail=""):
+        self.failures += not ok
+        print(("ok     " if ok else "FALHOU ") + name, "" if ok else detail, flush=True)
+
+    def title(self, text, seconds=15):
+        self.g.get_by_role("heading", level=1, name=text).wait_for(timeout=seconds * 1000)
+
+    def shot(self, name):
+        time.sleep(0.3)
+        self.g.screenshot(path=f"/out/{name}.png", full_page=True)
+
+    def click(self, name):
+        self.g.get_by_role("button", name=name, exact=True).first.click()
+
+    def refused(self, name, text):
+        self.click("Continuar")
+        alert = self.g.get_by_role("alert")
+        alert.wait_for()
+        self.check(name, text in alert.inner_text(), alert.inner_text())
+
+    def pick(self, role, name, on=True):
+        self.g.get_by_role(role, name=name).set_checked(on)
+
+    def fits(self, name):
+        self.check(f"{name}: sem rolagem lateral", not self.g.evaluate("document.documentElement.scrollWidth > innerWidth"))
+
+    def installed(self, where):
+        """Espera a instalação acabar em `where`; uma falha dela encerra o teste com a mensagem da tela."""
+        started = time.time()
+        while time.time() - started < 120:
+            if self.g.get_by_role("heading", level=1, name=where).count():
+                return self.check(f"instalado em {time.time() - started:.0f}s", True)
+            if self.g.get_by_text("A instalação parou").count():
+                break
+            time.sleep(0.5)
+        self.shot("falha")
+        raise SystemExit("FALHOU instalação: " + self.g.inner_text("main")[:900])
+
+
+def flow(p):
+    g, work, vpn = p.g, os.environ["WORK"], os.path.exists("/work/wg.conf")
+    p.title("Digite o código")
+    g.get_by_label("Código").fill("errado")
+    g.keyboard.press("Enter")
+    g.get_by_role("alert").wait_for()
+    g.get_by_label("Código").fill(os.environ["CODE"].lower())
+    g.keyboard.press("Enter")
+    p.title("Vamos montar")
+    p.shot("01-servidor")
+    p.click("Continuar")
+
+    p.title("Onde ficam")
+    g.get_by_label("Pasta das mídias").fill("/etc/x")
+    p.refused("pasta do sistema recusada", "pertence ao sistema")
+    g.get_by_label("Pasta das mídias").fill(work + "/data")
+    g.keyboard.press("Tab")
+    g.get_by_text("será criada").wait_for()
+    g.get_by_text("Pasta de configuração dos serviços").click()
+    g.get_by_label("Pasta de configuração", exact=True).fill(work + "/appdata")
+    g.keyboard.press("Tab")
+    p.shot("02-midias")
+    p.click("Continuar")
+
+    p.title("Quais serviços")
+    p.check("Sonarr Animes vem desligado", not g.get_by_role("checkbox", name="Sonarr Animes").is_checked())
+    p.pick("checkbox", "Lidarr", False)
+    ports = ["deluge", "prowlarr", "sonarr", "radarr", "jellyfin", "seerr", "sonarr_anime", "lidarr", "bazarr"]
+    for i, name in enumerate(ports):
+        g.locator(f"#port-{name}").fill(str(PORT + 1 + (2 if name == "radarr" else i)))
+    if not vpn:
+        g.get_by_text("Porta dos torrents").click()
+        g.locator("#port-torrent").fill(str(PORT + 50))
+    p.refused("porta repetida recusada", "Radarr")
+    p.click("Trocar por portas livres")
+    p.shot("03-servicos")
+    p.click("Continuar")
+
+    p.title("Como proteger")
+    p.pick("radio", "Escolher o provedor")
+    fields = {}
+    for name in ("mullvad", "nordvpn", "windscribe"):
+        g.get_by_label("Provedor", exact=True).select_option(name)
+        fields[name] = [g.get_by_label(x).count() for x in ("Endereço do WireGuard", "Chave pré-compartilhada")]
+    p.check("campos de cada provedor", fields == {"mullvad": [1, 0], "nordvpn": [0, 0], "windscribe": [1, 1]}, fields)
+    if vpn:
+        p.pick("radio", "Arquivo do WireGuard")
+        g.locator("input[type=file]").set_input_files("/work/wg.conf")
+        p.click("Testar VPN")
+        g.get_by_text("A VPN conectou").wait_for(timeout=60000)
+    else:
+        p.pick("radio", "Sem VPN")
+    p.shot("04-vpn")
+    p.click("Continuar")
+
+    p.title("Qual qualidade")
+    p.check("Full HD vem marcado", g.get_by_role("radio", name="Full HD (1080p)").is_checked())
+    p.pick("radio", "Só o processador")
+    p.pick("radio", "4K (2160p)")
+    p.check("aviso de 4K sem placa", g.get_by_text("pode travar ao converter 4K").count() == 1)
+    p.shot("05-qualidade")
+    p.pick("radio", "Full HD (1080p)")
+    if os.environ["GPU"]:
+        p.pick("radio", "Usar a placa NVIDIA")
+    p.click("Continuar")
+
+    p.title("Crie sua conta")
+    g.get_by_label("Usuário").fill("teste")
+    g.get_by_label("Senha").fill("curta")
+    p.refused("senha curta recusada", "10 caracteres")
+    g.get_by_label("Senha").fill(PASSWORD)
+    p.click("Continuar")
+    p.title("Tudo certo")
+    p.check("revisão mostra a qualidade", "Full HD (1080p)" in g.locator("dl.summary").inner_text())
+    p.shot("06-revisao")
+    p.click("Instalar")
+    p.title("Montando")
+    time.sleep(6)
+    p.shot("07-instalando")
+    p.installed("Onde procurar?")
+
+    g.locator(".pick .choice").first.wait_for(timeout=60000)
+    p.shot("08-indexers")
+    p.click("Ir para o painel")
+    panel(p)
+    change(p)
+
+
+def panel(p):
+    g = p.g
+    p.title("Seu media server")
+    g.locator(".apps li").first.wait_for()
+    p.shot("09-painel")
+    p.click("Registros")
+    g.locator("dialog pre").wait_for()
+    p.click("Fechar")
+    g.set_viewport_size({"width": 390, "height": 800})
+    p.fits("painel no celular")
+    p.shot("10-painel-celular")
+
+
+def change(p):
+    """Muda a configuração pelo painel, no celular: liga o Sonarr de animes e escolhe 4K."""
+    g = p.g
+    p.click("Mudar configuração")
+    p.title("Onde ficam")
+    p.fits("mídias no celular")
+    p.click("Continuar")
+    p.title("Quais serviços")
+    p.pick("checkbox", "Sonarr Animes")
+    p.check("explica o pedido de animes", g.get_by_text("abra “Avançado”").count() == 1)
+    p.fits("serviços no celular")
+    p.shot("11-servicos-celular")
+    p.click("Continuar")
+    p.title("Como proteger")
+    p.click("Continuar")
+    p.title("Qual qualidade")
+    p.pick("radio", "4K (2160p)")
+    p.check("explica o que muda na biblioteca", g.get_by_text("continua na qualidade de antes").count() == 1)
+    p.fits("qualidade no celular")
+    p.shot("12-qualidade-celular")
+    p.click("Continuar")
+    p.title("Crie sua conta")
+    g.get_by_label("Senha atual").fill("errada demais")
+    p.refused("senha errada recusada", "Não confere")
+    g.get_by_label("Senha atual").fill(PASSWORD)
+    p.click("Continuar")
+    p.title("Tudo certo")
+    p.click("Aplicar mudanças")
+    p.installed("Seu media server")
+    g.locator(".apps li").first.wait_for()
+    p.check("Sonarr Animes no painel", g.locator(".apps li", has_text="Sonarr Animes").count() == 1)
+    g.set_viewport_size({"width": 1280, "height": 860})
+    p.shot("13-painel-final")
+
+
+def inside():
+    from playwright.sync_api import sync_playwright
+    with sync_playwright() as playwright:
+        p = Page(playwright)
+        try:
+            flow(p)
+        except Exception:
+            p.shot("falha")
+            raise
+        # Senhas, portas e pastas recusadas de propósito aparecem no console como 4xx.
+        unexpected = [e for e in p.errors if "status of 4" not in e]
+        p.check("console sem erros", not unexpected, unexpected)
+        print("falhas:", p.failures)
+        return p.failures > 0
+
+
+if __name__ == "__main__":
+    sys.exit(inside() if os.environ.get("CODE") else host())

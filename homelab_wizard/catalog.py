@@ -32,10 +32,18 @@ DEFAULT_PORTS = {**{name: s["host_port"] for name, s in SERVICES.items() if s["h
 LIBRARY = {"radarr": "movies", "sonarr": "shows", "sonarr_anime": "animes", "lidarr": "music"}
 TORRENT_DIRS = ["torrents", "torrents/incomplete", "torrents/complete"]
 
+# Qualidade dos filmes e séries. `accept`: resoluções aceitas, da desejada para as alternativas;
+# uma alternativa só é baixada se a desejada não existir, e é trocada quando ela aparecer.
+QUALITIES = {
+    "720p": dict(profile="HD (720p)", accept=[720, 576, 480]),
+    "1080p": dict(profile="Full HD (1080p)", accept=[1080, 720]),
+    "2160p": dict(profile="4K (2160p)", accept=[2160, 1080]),
+}
+
 # Provedores que o gluetun configura sozinho, e os protocolos que cada um aceita nele.
+# O CyberGhost fica de fora: exige um certificado por conta, além de usuário e senha.
 VPN_PROVIDERS = {
     "airvpn": ["wireguard"],
-    "cyberghost": ["openvpn"],
     "expressvpn": ["openvpn"],
     "ivpn": ["openvpn", "wireguard"],
     "mullvad": ["wireguard"],
@@ -46,6 +54,14 @@ VPN_PROVIDERS = {
     "purevpn": ["openvpn"],
     "surfshark": ["openvpn", "wireguard"],
     "windscribe": ["openvpn", "wireguard"],
+}
+# O que o gluetun exige no WireGuard além da chave privada (conferido por tests/e2e/providers.py).
+WIREGUARD_NEEDS = {
+    "airvpn": ["addresses", "preshared_key"],
+    "ivpn": ["addresses"],
+    "mullvad": ["addresses"],
+    "surfshark": ["addresses"],
+    "windscribe": ["addresses", "preshared_key"],
 }
 
 

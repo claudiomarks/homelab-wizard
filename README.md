@@ -1,6 +1,6 @@
 # Homelab Wizard
 
-Uma página web que monta um media server completo em um Ubuntu Server recém-instalado. Ela pergunta onde ficam as mídias, quais serviços você quer e como proteger os downloads. Depois instala tudo, conecta os serviços entre si e vira um painel.
+Uma página web que monta um media server completo em um Ubuntu Server recém-instalado. Ela pergunta onde ficam as mídias, quais serviços você quer, em que qualidade baixar e como proteger os downloads. Depois instala tudo, conecta os serviços entre si e vira um painel.
 
 ## Instalar
 
@@ -18,7 +18,7 @@ sudo bash install.sh
 
 O script instala o Docker, se faltar, e mostra um endereço e um código. Abra o endereço em outro computador da mesma rede e digite o código. Rodar o script de novo atualiza a ferramenta sem mexer nos serviços.
 
-Requisitos: Ubuntu Server 22.04 ou mais novo, x86_64 e um usuário comum além do root.
+Requisitos: Ubuntu Server 22.04, 24.04 ou 26.04, x86_64 e um usuário comum além do root.
 
 ## O que ele instala
 
@@ -30,7 +30,8 @@ Requisitos: Ubuntu Server 22.04 ou mais novo, x86_64 e um usuário comum além d
 | Jellyfin | Onde você assiste | base |
 | Seerr | Onde a família faz pedidos | base |
 | Gluetun | VPN dos downloads | se você usar VPN |
-| Sonarr Animes, Lidarr e Bazarr | Animes, músicas e legendas | opcional |
+| Lidarr e Bazarr | Músicas e legendas | opcional |
+| Sonarr Animes | Um segundo Sonarr só para animes | opcional, desligado por padrão |
 | Watchtower | Atualização automática ([fork mantido](https://github.com/nicholas-fedor/watchtower)) | opcional |
 
 A configuração inclui:
@@ -38,12 +39,15 @@ A configuração inclui:
 - login único em todos os serviços;
 - Deluge como cliente de download, com uma label por serviço;
 - pastas raiz, bibliotecas do Jellyfin e perfil de legendas;
+- perfil de qualidade no Sonarr, no Radarr e no Seerr;
 - Prowlarr ligado a cada serviço, com os indexers públicos que você escolher;
 - aceleração de vídeo por NVIDIA, Intel ou AMD.
 
 ## Como funciona
 
 - **VPN:** com ela ligada, Deluge, Prowlarr e FlareSolverr usam a rede do Gluetun. Se o túnel cair, eles ficam sem internet e o resto continua funcionando.
+- **Qualidade:** HD (720p), Full HD (1080p) ou 4K (2160p). Se um título não existir na qualidade escolhida, vem a mais próxima abaixo, que é trocada quando a melhor aparecer. Cópias integrais de Blu-ray (remux) ficam de fora pelo tamanho. Mudar a escolha vale para os próximos títulos; os que já estão na biblioteca não são baixados de novo.
+- **Animes:** sem o Sonarr Animes, eles ficam junto das séries. Com ele, escolha o servidor Sonarr Animes em "Avançado" ao pedir pelo Seerr, que não faz essa separação sozinho.
 - **Pastas:** downloads e bibliotecas ficam sob a mesma raiz, montada como `/data` em todos os containers. Por isso os arquivos entram na biblioteca por hardlink, sem ocupar espaço em dobro.
 - **Discos:** a ferramenta monta discos já formatados e os registra em `/etc/fstab`, com cópia de segurança do arquivo. Ela nunca formata nem apaga.
 - **Stack:** os arquivos ficam em `/opt/stacks/media-server`. Se já existir uma stack ali que não foi criada por ela, a instalação para sem alterar nada.
@@ -79,9 +83,11 @@ tests/e2e/install-in-container.sh 24.04          # install.sh em um Ubuntu com s
 tests/e2e/fake-vpn.sh up /tmp/wg.conf            # servidor WireGuard descartável
 python3 tests/e2e/run.py --vpn /tmp/wg.conf --keep   # instalação real, em projeto Docker separado
 python3 tests/e2e/verify.py                      # confere cada serviço por dentro
+python3 tests/e2e/browser.py /tmp/telas          # percorre a página em um navegador e guarda as telas
+python3 tests/e2e/providers.py                   # o gluetun aceita o que geramos para cada provedor?
 python3 tests/e2e/run.py --clean && tests/e2e/fake-vpn.sh down
 ```
 
-Os testes não cobrem a instalação do driver NVIDIA nem a montagem de um disco físico.
+Os testes não cobrem a instalação do driver NVIDIA, a montagem de um disco físico, a conexão com provedores de VPN reais nem o Watchtower em uso.
 
 A fonte Barlow é distribuída sob a [SIL Open Font License](homelab_wizard/web/fonts/OFL.txt).

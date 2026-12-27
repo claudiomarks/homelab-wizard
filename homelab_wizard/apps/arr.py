@@ -1,5 +1,6 @@
 """Sonarr, Radarr, Lidarr e Prowlarr: a mesma família de API."""
 
+from ..catalog import QUALITIES
 from ..errors import WizardError
 from .http import Client
 
@@ -46,8 +47,46 @@ def wait_ready(name, port, key):
     return app
 
 
-def configure(name, port, key, folder, deluge, username, password):
+def profile_items(items, accept):
+    """Qualidades do perfil, da pior para a melhor, e o id daquela que encerra a busca."""
+    def sample(item):
+        return item.get("quality") or item["items"][0]["quality"]
+
+    def resolution(item):
+        q = sample(item)
+        return q["resolution"] or (480 if q["source"] == "dvd" else 0)  # o Radarr não informa a do DVD
+
+    def wanted(item):
+        q = sample(item)
+        # Cópias integrais de disco passam de 30 GB por filme; as demais são gravações ruins.
+        full_disc = q["source"].endswith("Raw") or q.get("modifier") not in (None, "none")
+        return resolution(item) in accept and not full_disc
+
+    for item in items:
+        item["allowed"] = wanted(item)
+        for child in item["items"]:
+            child["allowed"] = item["allowed"]
+    chosen = sorted((i for i in items if i["allowed"]), key=resolution)
+    # Os grupos são sempre os lançamentos da web: parar neles evita baixar de novo só pelo Blu-ray.
+    cutoff = next(i["id"] for i in chosen if i["items"] and resolution(i) == accept[0])
+    return [i for i in items if not i["allowed"]] + chosen, cutoff
+
+
+def ensure_profile(app, quality):
+    """Um perfil por qualidade: mudar a escolha não rebaixa nem baixa de novo o que já está na biblioteca."""
+    wanted = QUALITIES[quality]
+    if wanted["profile"] in [p["name"] for p in app.get("/qualityprofile")]:
+        return
+    profile = app.get("/qualityprofile/schema")
+    items, cutoff = profile_items(profile["items"], wanted["accept"])
+    profile.update(name=wanted["profile"], upgradeAllowed=True, cutoff=cutoff, items=items)
+    app.post("/qualityprofile", profile)
+
+
+def configure(name, port, key, folder, quality, deluge, username, password):
     app = wait_ready(name, port, key)
+    if name != "lidarr":
+        ensure_profile(app, quality)
     if folder not in [r["path"].rstrip("/") for r in app.get("/rootfolder")]:
         body = {"path": folder}
         if name == "lidarr":

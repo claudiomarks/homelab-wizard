@@ -14,7 +14,8 @@ DEFAULT_CONFIG = {
     "puid": 1000,
     "pgid": 1000,
     "paths": {"data": "", "appdata": "/opt/appdata"},
-    "services": {name: name != "watchtower" for name in OPTIONAL},
+    "services": {name: name not in ("sonarr_anime", "watchtower") for name in OPTIONAL},
+    "quality": "1080p",
     "ports": dict(DEFAULT_PORTS),
     "vpn": {
         "enabled": False,

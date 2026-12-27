@@ -156,7 +156,7 @@ dialog .list button:hover { background: var(--bench); }
 @media (max-width: 60rem) {
   .layout { grid-template-columns: minmax(0, 1fr); }
   .layout > aside { position: static; max-width: 26rem; }
-  .steps { display: none; }
+  .top nav { display: none; }
 }
 @media (max-width: 34rem) {
   h1 { font-size: 1.75rem; }

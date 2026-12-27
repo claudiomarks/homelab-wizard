@@ -5,7 +5,7 @@ import ipaddress
 import re
 import socket
 
-from .catalog import VPN_PROVIDERS
+from .catalog import VPN_PROVIDERS, WIREGUARD_NEEDS
 from .errors import WizardError
 
 
@@ -93,15 +93,14 @@ def provider_env(vpn, credentials):
         raise WizardError("vpn_provider_invalid")
     env = {"VPN_SERVICE_PROVIDER": provider, "VPN_TYPE": kind}
     if kind == "wireguard":
-        if not _is_key(credentials.get("private_key", "")):
+        needs = WIREGUARD_NEEDS.get(provider, [])
+        env["WIREGUARD_PRIVATE_KEY"] = credentials.get("private_key", "")
+        if "preshared_key" in needs:
+            env["WIREGUARD_PRESHARED_KEY"] = credentials.get("preshared_key", "")
+        if not all(_is_key(v) for k, v in env.items() if k.endswith("_KEY")):
             raise WizardError("vpn_key_invalid")
-        env["WIREGUARD_PRIVATE_KEY"] = credentials["private_key"]
-        if credentials.get("addresses"):
-            env["WIREGUARD_ADDRESSES"] = _ipv4_only(credentials["addresses"])
-        if credentials.get("preshared_key"):
-            if not _is_key(credentials["preshared_key"]):
-                raise WizardError("vpn_key_invalid")
-            env["WIREGUARD_PRESHARED_KEY"] = credentials["preshared_key"]
+        if "addresses" in needs:
+            env["WIREGUARD_ADDRESSES"] = _ipv4_only(credentials.get("addresses", ""))
     else:
         user, password = credentials.get("user", ""), credentials.get("password", "")
         if not user or not password or re.search(r"['\r\n\\]", user + password):

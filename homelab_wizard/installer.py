@@ -273,11 +273,12 @@ class Installer:
     def step_vpn(self, config):
         self.release_ports(config)
         self.stream(self.compose_cmd("up", "-d", "gluetun"), timeout=120)
-        status = wait_healthy(lambda: self.compose("ps", "-q", "gluetun").stdout.strip(), 90)
+        status = wait_healthy(lambda: self.compose("ps", "-aq", "gluetun").stdout.strip(), 90)
         if status != "healthy":
-            self.log(self.compose("logs", "--no-color", "--tail", "30", "gluetun").stdout)
+            log = self.compose("logs", "--no-color", "--no-log-prefix", "--tail", "30", "gluetun").stdout
+            self.log(log)
             self.compose("stop", "gluetun")  # não fica tentando em segundo plano
-            raise WizardError("vpn_failed", 502)
+            raise vpn_error(status, log)
         inside = self.vpn_ip()
         self.log(f"VPN: {inside}")
         return "vpn_same_ip" if inside and inside == public_ip() else None
@@ -298,7 +299,7 @@ class Installer:
 
     def step_arr(self, config, name):
         arr.configure(name, config["ports"][name], self.store.secret("api_keys")[name],
-                      "/data/" + LIBRARY[name], internal_host(config, "deluge"), config["username"],
+                      "/data/" + LIBRARY[name], config["quality"], internal_host(config, "deluge"), config["username"],
                       self.store.secret("app_password"))
 
     def step_prowlarr(self, config):
@@ -327,7 +328,7 @@ class Installer:
         arrs = {n: (keys[n], "/data/" + LIBRARY[n], SERVICES[n]["port"], config["ports"][n])
                 for n in ("radarr", "sonarr", "sonarr_anime") if n in enabled_services(config)}
         seerr.configure(config["ports"]["seerr"], config["username"], self.store.secret("app_password"),
-                        config["language"], arrs)
+                        config["language"], config["quality"], arrs)
 
 
 # ---------------------------------------------------------------- funções soltas
@@ -338,18 +339,30 @@ def boot_id():
 
 
 def wait_healthy(container, timeout):
-    """Espera o healthcheck; `container` é uma função porque o id surge depois do `up`."""
+    """Espera o healthcheck; `container` é uma função porque o id surge depois do `up`.
+
+    Um container que já terminou recusou a própria configuração: não adianta esperar.
+    """
     deadline = time.monotonic() + timeout
     status = "missing"
     while time.monotonic() < deadline:
         cid = container()
         if cid:
-            status = system.run(["docker", "inspect", "--format", "{{.State.Health.Status}}", cid],
+            status = system.run(["docker", "inspect", "--format", "{{if or .State.Restarting (eq .State.Status "
+                                 "\"exited\")}}exited{{else}}{{.State.Health.Status}}{{end}}", cid],
                                 check=False).stdout.strip()
-            if status == "healthy":
+            if status in ("healthy", "exited"):
                 break
         time.sleep(1)
     return status
+
+
+def vpn_error(status, log):
+    """O gluetun termina quando recusa a configuração, e diz o motivo na linha ERROR."""
+    reason = re.search(r"ERROR (.+)", re.sub(r"\x1b\[[0-9;]*m", "", log))
+    if status == "exited" and reason:
+        return WizardError("vpn_rejected", 502, detail=reason[1].strip()[:400])
+    return WizardError("vpn_failed", 502)
 
 
 def public_ip():
@@ -373,8 +386,10 @@ def test_vpn(env, project):
         try:
             system.run(["docker", "run", "-d", "--name", name, "--cap-add", "NET_ADMIN",
                         "--device", "/dev/net/tun", "--env-file", envfile, GLUETUN_IMAGE], timeout=60)
-            if wait_healthy(lambda: name, 45) != "healthy":
-                raise WizardError("vpn_failed", 502)
+            status = wait_healthy(lambda: name, 45)
+            if status != "healthy":
+                r = system.run(["docker", "logs", name], check=False)
+                raise vpn_error(status, r.stdout + r.stderr)
             inside = ""
             for _ in range(10):
                 inside = system.run(["docker", "exec", name, "cat", "/tmp/gluetun/ip"], check=False).stdout.strip()
