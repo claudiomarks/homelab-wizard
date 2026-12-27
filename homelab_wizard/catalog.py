@@ -1,0 +1,62 @@
+"""Serviços que a ferramenta sabe instalar.
+
+`vpn`: sai pela VPN quando ela está ligada (compartilha a rede do gluetun).
+`port`: porta dentro do container. `host_port`: porta padrão no servidor;
+None significa que o serviço só é usado pelos outros containers.
+"""
+
+LSIO = "lscr.io/linuxserver/"
+
+SERVICES = {
+    "deluge": dict(image=LSIO + "deluge:latest", port=8112, host_port=8112, vpn=True, data=True),
+    "prowlarr": dict(image=LSIO + "prowlarr:latest", port=9696, host_port=9696, vpn=True),
+    "flaresolverr": dict(image="ghcr.io/flaresolverr/flaresolverr:latest", port=8191, host_port=None, vpn=True),
+    "sonarr": dict(image=LSIO + "sonarr:latest", port=8989, host_port=8989, data=True),
+    "radarr": dict(image=LSIO + "radarr:latest", port=7878, host_port=7878, data=True),
+    "jellyfin": dict(image=LSIO + "jellyfin:latest", port=8096, host_port=8096, data=True),
+    "seerr": dict(image="ghcr.io/seerr-team/seerr:latest", port=5055, host_port=5055),
+    "sonarr_anime": dict(image=LSIO + "sonarr:latest", port=8989, host_port=8988, data=True, optional=True),
+    "lidarr": dict(image=LSIO + "lidarr:latest", port=8686, host_port=8686, data=True, optional=True),
+    "bazarr": dict(image=LSIO + "bazarr:latest", port=6767, host_port=6767, data=True, optional=True),
+    # O projeto original (containrrr/watchtower) foi arquivado em dezembro de 2025.
+    "watchtower": dict(image="ghcr.io/nicholas-fedor/watchtower:latest", port=None, host_port=None, optional=True),
+}
+
+GLUETUN_IMAGE = "qmcgaw/gluetun:latest"
+OPTIONAL = [name for name, s in SERVICES.items() if s.get("optional")]
+# "torrent" é a porta por onde os outros participantes chegam ao Deluge quando não há VPN.
+DEFAULT_PORTS = {**{name: s["host_port"] for name, s in SERVICES.items() if s["host_port"]}, "torrent": 6881}
+
+# Pasta de mídia de cada serviço, relativa à pasta de dados. Downloads e biblioteca
+# ficam sob a mesma raiz para que os apps usem hardlink em vez de copiar o arquivo.
+LIBRARY = {"radarr": "movies", "sonarr": "shows", "sonarr_anime": "animes", "lidarr": "music"}
+TORRENT_DIRS = ["torrents", "torrents/incomplete", "torrents/complete"]
+
+# Provedores que o gluetun configura sozinho, e os protocolos que cada um aceita nele.
+VPN_PROVIDERS = {
+    "airvpn": ["wireguard"],
+    "cyberghost": ["openvpn"],
+    "expressvpn": ["openvpn"],
+    "ivpn": ["openvpn", "wireguard"],
+    "mullvad": ["wireguard"],
+    "nordvpn": ["openvpn", "wireguard"],
+    "private internet access": ["openvpn"],
+    "privatevpn": ["openvpn"],
+    "protonvpn": ["openvpn", "wireguard"],
+    "purevpn": ["openvpn"],
+    "surfshark": ["openvpn", "wireguard"],
+    "windscribe": ["openvpn", "wireguard"],
+}
+
+
+def enabled_services(config):
+    return [n for n, s in SERVICES.items() if not s.get("optional") or config["services"].get(n)]
+
+
+def behind_vpn(config, name):
+    return bool(config["vpn"]["enabled"] and SERVICES[name].get("vpn"))
+
+
+def internal_host(config, name):
+    """Nome pelo qual os outros containers acham o serviço."""
+    return "gluetun" if behind_vpn(config, name) else name
