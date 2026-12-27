@@ -104,7 +104,7 @@ def docker(*args, **kw):
 
 
 def clean():
-    subprocess.run(["docker", "rm", "-f", *("hwaudio-" + n for n in ["indexer", *PORTS])], capture_output=True)
+    subprocess.run(["docker", "rm", "-f", "-v", *("hwaudio-" + n for n in ["indexer", *PORTS])], capture_output=True)
     subprocess.run(["docker", "network", "rm", "hwaudio"], capture_output=True)
 
 

@@ -54,6 +54,12 @@ check("fase concluída, senha em texto apagada", state["phase"] == "done" and "a
 check(".env e segredos só para o dono", all(os.stat(p).st_mode & 0o077 == 0 for p in (
     f"{work}/stack/.env", f"{work}/state/secrets.json", f"{work}/state/state.json")))
 
+ids = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={project}"],
+                     capture_output=True, text=True).stdout.split()
+loose = subprocess.run(["docker", "inspect", "--format", "{{range .Mounts}}{{if eq .Type \"volume\"}}{{$.Name}}:"
+                        "{{.Destination}} {{end}}{{end}}", *ids], capture_output=True, text=True).stdout.split()
+check("nenhum volume fora das pastas escolhidas", ids and not loose, loose)
+
 d = Deluge(ports["deluge"])
 check("Deluge: senha de fábrica recusada", d.rpc("auth.login", "deluge") is False)
 check("Deluge: senha escolhida aceita", d.rpc("auth.login", PASSWORD) is True)

@@ -5,7 +5,7 @@ from collections import Counter
 from ..catalog import QUALITIES, profile_name
 from ..errors import WizardError
 from . import audio_rules
-from .http import Client
+from .http import Client, retry
 
 VERSION = {"sonarr": "v3", "sonarr_anime": "v3", "radarr": "v3", "lidarr": "v1", "prowlarr": "v1"}
 CATEGORY_FIELD = {"sonarr": "tvCategory", "sonarr_anime": "tvCategory", "radarr": "movieCategory",
@@ -152,7 +152,9 @@ def flare_tag(prowlarr):
 def configure_prowlarr(port, key, url, flare_url, targets, username, password):
     """`targets`: {nome: (url interna, chave)} dos apps que recebem os indexers."""
     app = wait_ready("prowlarr", port, key)
-    app.upsert("indexerProxy", "FlareSolverr", "FlareSolverr", {"host": flare_url}, tags=[flare_tag(app)])
+    # Ao salvar, o Prowlarr testa a conexão com o FlareSolverr.
+    tags = [flare_tag(app)]
+    retry(lambda: app.upsert("indexerProxy", "FlareSolverr", "FlareSolverr", {"host": flare_url}, tags=tags))
     for name, (target, target_key) in targets.items():
         implementation = "Sonarr" if name == "sonarr_anime" else LABEL[name]
         app.upsert("applications", implementation, LABEL[name], syncLevel="fullSync",

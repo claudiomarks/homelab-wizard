@@ -103,7 +103,8 @@ def build(config, project, vpn_env, api_keys):
             attach(s, name)
 
         if name == "flaresolverr":
-            s["environment"] = ["LOG_LEVEL=info", "TZ=${TZ}"]
+            # A imagem declara um /config que não usa. Sem isto, cada `down` deixaria um volume vazio para trás.
+            s.update(environment=["LOG_LEVEL=info", "TZ=${TZ}"], volumes=[{"type": "tmpfs", "target": "/config"}])
         elif name == "seerr":
             s.update(init=True, user="${PUID}:${PGID}", environment=["TZ=${TZ}", "PORT=5055"],
                      volumes=["${APPDATA_DIR}/seerr:/app/config"])

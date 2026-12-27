@@ -71,6 +71,18 @@ class Client:
             time.sleep(1)
 
 
+def retry(call, timeout=90):
+    """Repete uma chamada que depende de outro app, porque ele pode ainda estar ligando."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return call()
+        except WizardError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(2)
+
+
 def _reason(raw):
     """Extrai a mensagem útil das respostas de erro, que variam entre os apps."""
     text = raw.decode(errors="replace").strip()

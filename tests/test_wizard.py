@@ -313,6 +313,19 @@ class AudioTest(Case):
             self.assertEqual(configure.call_args.args[-1], expected, (applied, audio))
 
 
+class ProwlarrTest(Case):
+    def test_waits_for_flaresolverr(self):
+        """O Prowlarr testa o FlareSolverr ao salvar; recém-criado, ele ainda recusa a conexão."""
+        refused = WizardError("app_rejected", detail="Connection refused (flaresolverr:8191)")
+        for answers, clock, fine in (([refused, refused, None], [0, 1, 2], True), ([refused, refused], [0, 1, 91], False)):
+            app = mock.Mock(**{"get.return_value": [], "post.return_value": {"id": 1}, "upsert.side_effect": answers})
+            with mock.patch.object(arr, "wait_ready", return_value=app), mock.patch("time.sleep"), \
+                    mock.patch("time.monotonic", side_effect=clock):
+                run = lambda: arr.configure_prowlarr(1, "k", "http://prowlarr", "http://flaresolverr", {}, "u", "p")  # noqa: E731
+                run() if fine else self.fails("app_rejected", run)
+            self.assertEqual((app.upsert.call_count, app.set_login.called), (len(answers), fine))
+
+
 class JellyfinTest(Case):
     def test_waits_for_the_real_server(self):
         """Enquanto liga, um servidor provisório diz que a configuração inicial falta, mesmo que já tenha sido feita."""

@@ -67,6 +67,7 @@ python3 tests/e2e/providers.py               # ao mexer em provedores ou credenc
 - Animes têm três modos: `anime_folder` (pasta própria no Sonarr comum), `services.sonarr_anime` (segundo Sonarr) ou nenhum. `libraries()` traduz isso em pastas, com a chave `sonarr_anime` nos dois primeiros.
 - Opção nova na configuração entra em `DEFAULT_CONFIG`: instalações e backups antigos não a têm e são completados por ele.
 - O registro do GitHub recusa downloads de vez em quando ("retry-after"). Baixe imagens sempre por `insist()`.
+- Uma pasta que a imagem declara como volume e o compose não monta vira um volume anônimo, que sobra a cada `down`. Monte todas; o `verify.py` confere.
 - O gluetun termina quando recusa a configuração; `vpn_error()` mostra o motivo que ele deu.
 - O Deluge só aceita labels com `a-z`, `0-9` e `-`: `sonarr_anime` vira `sonarr-anime`.
 - A página do Deluge só reconecta ao daemon após reiniciar se `default_daemon` estiver definido.
