@@ -17,7 +17,7 @@ from . import backup, compose, settings, system
 from .apps import arr, bazarr, deluge, jellyfin, seerr
 from .auth import hash_secret
 from .catalog import (GLUETUN_IMAGE, SERVICES, TORRENT_DIRS, behind_vpn, enabled_services, internal_host,
-                      libraries)
+                      libraries, profile_name)
 from .errors import WizardError
 from .state import DEFAULT_CONFIG, merge, write_private
 
@@ -482,8 +482,8 @@ class Installer:
         if name == "sonarr" and config["anime_folder"]:
             folders.append(libraries(config)["sonarr_anime"])
         arr.configure(name, config["ports"][name], self.store.secret("api_keys")[name],
-                      folders, config["quality"], internal_host(config, "deluge"), config["username"],
-                      self.store.secret("app_password"))
+                      folders, config["quality"], config["audio"], config["language"],
+                      internal_host(config, "deluge"), config["username"], self.store.secret("app_password"))
 
     def step_prowlarr(self, config):
         keys = self.store.secret("api_keys")
@@ -502,8 +502,11 @@ class Installer:
 
     def step_jellyfin(self, config):
         device = system.render_node(config["gpu"]) if config["gpu"] in ("intel", "amd") else None
+        # Depois da instalação, a pessoa pode ter ajustado isto no próprio Jellyfin: só mexe se a escolha mudou.
+        before = self.store.applied and merge(DEFAULT_CONFIG, self.store.applied)["audio"]
         jellyfin.configure(config["ports"]["jellyfin"], config["username"], self.store.secret("app_password"),
-                           config["language"], libraries(config), config["gpu"], device)
+                           config["language"], libraries(config), config["gpu"], device,
+                           config["audio"] if config["audio"] != before else None)
 
     def step_seerr(self, config):
         keys = self.store.secret("api_keys")
@@ -511,7 +514,7 @@ class Installer:
         arrs = {n: (keys[n], folders[n], SERVICES[n]["port"], config["ports"][n])
                 for n in ("radarr", "sonarr", "sonarr_anime") if n in enabled_services(config)}
         seerr.configure(config["ports"]["seerr"], config["username"], self.store.secret("app_password"),
-                        config["language"], config["quality"], arrs,
+                        config["language"], profile_name(config["quality"], config["audio"]), arrs,
                         folders["sonarr_anime"] if config["anime_folder"] else None)
 
 

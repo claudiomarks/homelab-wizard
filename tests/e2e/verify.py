@@ -15,7 +15,7 @@ from homelab_wizard.apps.bazarr import read_key  # noqa: E402
 from homelab_wizard.apps.deluge import Deluge  # noqa: E402
 from homelab_wizard.apps.http import Client  # noqa: E402
 from homelab_wizard.apps.jellyfin import CLIENT  # noqa: E402
-from homelab_wizard.catalog import QUALITIES, libraries  # noqa: E402
+from homelab_wizard.catalog import libraries, profile_name  # noqa: E402
 from homelab_wizard.errors import WizardError  # noqa: E402
 from run import PASSWORD, USER  # noqa: E402
 
@@ -61,6 +61,7 @@ c = d.rpc("core.get_config")
 check("Deluge: pastas e porta", c["move_completed_path"] == "/data/torrents/complete" and not c["random_port"]
       and c["listen_ports"][0] == ((vpn and config["vpn"]["forwarded_port"]) or ports["torrent"]), c["listen_ports"])
 
+wanted_profile = profile_name(config["quality"], config["audio"])
 arrs = [n for n in ("sonarr", "sonarr_anime", "radarr", "lidarr") if n in ("sonarr", "radarr") or config["services"][n]]
 for name in arrs + ["prowlarr"]:
     app = Arr(name, ports[name], keys[name])
@@ -74,8 +75,8 @@ for name in arrs + ["prowlarr"]:
         app.post("/downloadclient/test", client | {"fields": [
             f | {"value": PASSWORD} if f["name"] == "password" else f for f in client["fields"]]})
         check(f"{name}: fala com o Deluge", True)
-        profile = next((p for p in app.get("/qualityprofile") if p["name"] == QUALITIES[config["quality"]]["profile"]), None)
-        check(f"{name}: perfil de qualidade", name == "lidarr" or profile and profile["upgradeAllowed"], config["quality"])
+        profile = next((p for p in app.get("/qualityprofile") if p["name"] == wanted_profile), None)
+        check(f"{name}: perfil de qualidade", name == "lidarr" or profile and profile["upgradeAllowed"], wanted_profile)
         check(f"{name}: pasta raiz acessível", all(r["accessible"] for r in app.get("/rootfolder")))
 labels = d.rpc("label.get_labels")
 print("       labels no Deluge:", labels)
@@ -92,6 +93,9 @@ libs = {l["Name"]: l["Locations"] for l in j.get("/Library/VirtualFolders")}
 # Desligar um serviço não apaga a biblioteca dele: os arquivos continuam no disco.
 wanted = set(libraries(config).values())
 check("Jellyfin: bibliotecas", wanted <= {p for l in libs.values() for p in l}, libs)
+prefers = s["User"]["Configuration"]
+check("Jellyfin: áudio e legenda", (prefers["AudioLanguagePreference"], prefers["SubtitleLanguagePreference"], prefers["SubtitleMode"])
+      == ("por" if config["audio"] == "dubbed" else "OriginalLanguage", "por", "Smart"), prefers)
 hw = j.get("/System/Configuration/encoding")["HardwareAccelerationType"]
 check("Jellyfin: aceleração", hw == {"nvidia": "nvenc", "none": "none", "intel": "qsv", "amd": "vaapi"}[config["gpu"]], hw)
 if config["gpu"] == "nvidia":
@@ -105,8 +109,8 @@ check("Seerr: inicializado e em português", e.get("/settings/public")["initiali
       and e.get("/settings/main")["locale"] == "pt-BR")
 check("Seerr: Radarr e Sonarr", len(e.get("/settings/radarr")) == 1
       and len(e.get("/settings/sonarr")) == 1 + ("sonarr_anime" in arrs))
-check("Seerr: pede na qualidade escolhida", all(x["activeProfileName"] == QUALITIES[config["quality"]]["profile"]
-                                               for k in ("radarr", "sonarr") for x in e.get(f"/settings/{k}")))
+check("Seerr: pede na qualidade e no áudio escolhidos", all(x["activeProfileName"] == wanted_profile
+                                                         for k in ("radarr", "sonarr") for x in e.get(f"/settings/{k}")))
 sonarr = Arr("sonarr", ports["sonarr"], keys["sonarr"])
 anime_folder = "/data/animes" if config["anime_folder"] else "/data/shows"
 check("Sonarr: pastas raiz", {"/data/shows", anime_folder} <= {r["path"].rstrip("/") for r in sonarr.get("/rootfolder")})

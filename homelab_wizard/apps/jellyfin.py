@@ -11,6 +11,7 @@ LIBRARIES = {  # serviço: (tipo, nome por idioma)
     "sonarr_anime": ("tvshows", {"pt-BR": "Animes", "en-US": "Anime", "es-ES": "Anime"}),
     "lidarr": ("music", {"pt-BR": "Músicas", "en-US": "Music", "es-ES": "Música"}),
 }
+LANGUAGES = {"pt-BR": "por", "en-US": "eng", "es-ES": "spa"}
 CODECS = ["h264", "hevc", "mpeg2video", "vc1"]
 
 
@@ -27,13 +28,24 @@ def encoding_options(gpu, device):
     return {"HardwareAccelerationType": "none"}
 
 
-def configure(port, username, password, language, folders, gpu, device):
-    """`folders`: {serviço: caminho no container} das bibliotecas a criar."""
+def wait_ready(api):
+    """Espera o Jellyfin terminar de ligar e diz se a configuração inicial dele já foi feita.
+
+    Enquanto liga ou converte o banco de dados, um servidor provisório responde no lugar dele: os nomes vêm em
+    minúscula, a configuração inicial aparece sempre como pendente e até o /health devolve 200.
+    """
+    info = api.wait("/System/Info/Public", ready=lambda i: isinstance(i, dict) and "StartupWizardCompleted" in i)
+    api.wait("/health" if info["StartupWizardCompleted"] else "/Startup/Configuration")
+    return info["StartupWizardCompleted"]
+
+
+def configure(port, username, password, language, folders, gpu, device, audio=None):
+    """`folders`: {serviço: caminho no container} das bibliotecas a criar.
+
+    `audio`: None mantém as preferências de áudio e legenda que a pessoa já tem no Jellyfin.
+    """
     api = Client("jellyfin", port, headers={"Authorization": CLIENT})
-    info = api.wait("/System/Info/Public")
-    # O endereço responde alguns segundos antes de o servidor terminar de iniciar.
-    api.wait("/Startup/Configuration" if not info["StartupWizardCompleted"] else "/health")
-    if not info["StartupWizardCompleted"]:
+    if not wait_ready(api):
         lang, country = language.split("-")
         api.post("/Startup/Configuration", {"ServerName": "Media server", "UICulture": language,
                                             "MetadataCountryCode": country, "PreferredMetadataLanguage": lang})
@@ -48,6 +60,13 @@ def configure(port, username, password, language, folders, gpu, device):
             raise WizardError("app_password", 502, app="jellyfin")
         raise
     api.headers["Authorization"] = f'{CLIENT}, Token="{session["AccessToken"]}"'
+
+    if audio:
+        spoken = LANGUAGES[language]
+        # Smart: legenda só quando o áudio está em outro idioma.
+        api.post(f"/Users/Configuration?userId={session['User']['Id']}", session["User"]["Configuration"] | {
+            "AudioLanguagePreference": spoken if audio == "dubbed" else "OriginalLanguage",
+            "PlayDefaultAudioTrack": False, "SubtitleLanguagePreference": spoken, "SubtitleMode": "Smart"})
 
     existing = {p for lib in api.get("/Library/VirtualFolders") for p in lib.get("Locations") or []}
     for service, path in folders.items():

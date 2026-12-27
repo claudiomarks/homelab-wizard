@@ -136,7 +136,7 @@ export async function installing(root, system, { onDone, onChange, onPanel }) {
   }
 }
 
-export async function indexers(root, { onDone }) {
+export async function indexers(root, { dubbed, onDone }) {
   const main = el("main");
   root.replaceChildren(header(button(t("indexers.skip"), onDone, "quiet small")), el("div", { class: "layout" }, main));
   const title = el("h1", { tabindex: "-1" }, t("indexers.title"));
@@ -148,7 +148,7 @@ export async function indexers(root, { onDone }) {
   try {
     ({ indexers: items } = await api("GET", "/api/indexers"));
   } catch (e) {
-    body.replaceChildren(note("bad", explain(e)), el("div", { class: "actions" }, button(t("retry"), () => indexers(root, { onDone })), button(t("indexers.skip"), onDone, "quiet")));
+    body.replaceChildren(note("bad", explain(e)), el("div", { class: "actions" }, button(t("retry"), () => indexers(root, { dubbed, onDone })), button(t("indexers.skip"), onDone, "quiet")));
     return;
   }
   const chosen = new Set();
@@ -192,7 +192,7 @@ export async function indexers(root, { onDone }) {
     el("div", { class: "field" }, el("label", { for: "ix-l" }, t("indexers.language")), language));
   search.id = "ix-q";
   language.id = "ix-l";
-  body.replaceChildren(filters, list, message, el("div", { class: "actions" }, add, button(t("indexers.finish"), onDone, "quiet")),
+  body.replaceChildren(...[dubbed && note("plain", t("indexers.dubbed"))].filter(Boolean), filters, list, message, el("div", { class: "actions" }, add, button(t("indexers.finish"), onDone, "quiet")),
     el("p", { class: "hint" }, t("indexers.private")));
 }
 

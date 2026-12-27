@@ -17,6 +17,7 @@ DEFAULT_CONFIG = {
     "services": {name: name not in ("sonarr_anime", "watchtower") for name in OPTIONAL},
     "anime_folder": False,  # animes em pasta própria, no Sonarr comum; não vale com o Sonarr Animes
     "quality": "1080p",
+    "audio": "original",
     "ports": dict(DEFAULT_PORTS),
     "vpn": {
         "enabled": False,

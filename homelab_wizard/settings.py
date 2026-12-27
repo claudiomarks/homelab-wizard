@@ -4,7 +4,7 @@ import os
 import re
 
 from . import system, vpn
-from .catalog import DEFAULT_PORTS, OPTIONAL, QUALITIES, enabled_services
+from .catalog import AUDIO, DEFAULT_PORTS, OPTIONAL, QUALITIES, enabled_services
 from .errors import WizardError
 from .state import merge
 
@@ -74,6 +74,8 @@ def apply(store, body):
         new["gpu"] = body["gpu"]
     if body.get("quality") in QUALITIES:
         new["quality"] = body["quality"]
+    if body.get("audio") in AUDIO:
+        new["audio"] = body["audio"]
     new["paths"] = {k: system.clean_path(new["paths"].get(k)) for k in ("data", "appdata")}
     system.check_storage(**new["paths"])
     if store.applied and new["paths"]["appdata"] != store.applied["paths"]["appdata"]:

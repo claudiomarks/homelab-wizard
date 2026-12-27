@@ -1,5 +1,6 @@
 """Testes sem Docker nem root: python3 -m unittest discover -s tests"""
 import base64
+import copy
 import http.client
 import json
 import os
@@ -16,9 +17,9 @@ from unittest import mock
 import yaml
 
 from homelab_wizard import backup, compose, installer, server, settings, system, vpn
-from homelab_wizard.apps import arr, seerr
+from homelab_wizard.apps import arr, audio_rules, jellyfin, seerr
 from homelab_wizard.auth import Auth, hash_secret, new_setup_code, normalize_code
-from homelab_wizard.catalog import QUALITIES, WIREGUARD_NEEDS, libraries
+from homelab_wizard.catalog import AUDIO, QUALITIES, WIREGUARD_NEEDS, libraries, profile_name
 from homelab_wizard.errors import WizardError
 from homelab_wizard.state import DEFAULT_CONFIG, Store, merge
 
@@ -118,7 +119,223 @@ class QualityTest(Case):
             store.set_config({"services": {"sonarr_anime": True}})  # instalado antes de existir a escolha
             again = Store(d).config
             self.assertEqual((again["quality"], again["services"]["sonarr_anime"]), ("1080p", True))
-            self.assertFalse(again["anime_folder"])
+            self.assertEqual((again["anime_folder"], again["audio"]), (False, "original"))
+
+
+class AudioTest(Case):
+    IDS = {"radarr": {"English": 1, "French": 2, "Spanish": 3, "Hindi": 26, "Japanese": 8, "Portuguese": 18,
+                      "Portuguese (Brazil)": 30, "Spanish (Latino)": 37},
+           "sonarr": {"English": 1, "French": 2, "Spanish": 3, "Hindi": 26, "Japanese": 8, "Portuguese": 18,
+                      "Portuguese (Brazil)": 33, "Spanish (Latino)": 34}}
+
+    def app(self, name):
+        """Um Sonarr ou Radarr de mentira, que guarda as regras e os perfis criados."""
+        formats, profiles = [], []
+
+        def get(path):
+            if path == "/qualityprofile/schema":
+                extra = {"language": {"id": -2, "name": "Original"}} if name == "radarr" else {}
+                return {"items": QualityTest.schema(), "cutoffFormatScore": 0, "minFormatScore": 0, **extra,
+                        "formatItems": [{"format": f["id"], "name": f["name"], "score": 0} for f in formats]}
+            if path.startswith("/qualityprofile/"):
+                return copy.deepcopy(profiles[int(path.rsplit("/", 1)[1]) - 1])
+            return copy.deepcopy({"/customformat": formats, "/qualityprofile": profiles,
+                                  "/language": [{"id": i, "name": n} for n, i in self.IDS[name].items()]}[path])
+
+        def post(path, body):
+            rows = {"/customformat": formats, "/qualityprofile": profiles}[path]
+            rows.append({"id": len(rows) + 1, **body})
+            for profile in profiles if rows is formats else []:
+                profile["formatItems"].append({"format": len(rows), "name": body["name"], "score": 0})
+            return rows[-1]
+
+        def put(path, body):
+            profiles[int(path.rsplit("/", 1)[1]) - 1] = body
+        return types.SimpleNamespace(app=name, get=get, post=post, put=put, formats=formats, profiles=profiles)
+
+    def points(self, app, title, heard, original="English", resolution=1080):
+        """A nota de um nome com os idiomas lidos, pelas contas do Sonarr e do Radarr (SpecificationMatchesGroup)."""
+        names = {i: n for n, i in self.IDS[app.app].items()} | {-2: original}
+        total = 0
+        for rule in app.formats:
+            groups = {}
+            for c in rule["specifications"]:
+                value = c["fields"][0]["value"]
+                hit = {"LanguageSpecification": lambda: names[value] in heard,
+                       "ResolutionSpecification": lambda: value == resolution,
+                       "ReleaseTitleSpecification": lambda: re.search(value, title, re.I)}[c["implementation"]]()
+                groups.setdefault(c["implementation"], []).append((bool(hit) != c["negate"], c["required"]))
+            if all(any(ok for ok, _ in g) and all(ok for ok, must in g if must) for g in groups.values()):
+                total += next(f["score"] for f in app.profiles[-1]["formatItems"] if f["format"] == rule["id"])
+        return total
+
+    def ready(self, name, audio, language="pt-BR"):
+        app = self.app(name)
+        arr.ensure_profile(app, "1080p", audio, language)
+        return app
+
+    def test_one_profile_per_choice(self):
+        names = [profile_name(q, a) for q in QUALITIES for a in AUDIO]
+        self.assertEqual(len(set(names)), len(QUALITIES) * len(AUDIO))
+        self.assertEqual(profile_name("1080p", "original"), "Full HD (1080p)")  # o perfil de quem instalou antes
+
+    def test_original(self):
+        radarr, sonarr = self.ready("radarr", "original"), self.ready("sonarr", "original")
+        for app in (radarr, sonarr):
+            arr.ensure_profile(app, "1080p", "original", "pt-BR")
+            self.assertEqual(len(app.profiles), 1)
+        self.assertEqual((radarr.formats, radarr.profiles[0]["language"]["name"]), ([], "Original"))
+        self.assertEqual(radarr.profiles[0]["cutoffFormatScore"], 0)
+        self.assertEqual([f["name"] for f in sonarr.formats], ["Sem o áudio original"])
+        # Nota nenhuma leva a trocar um arquivo: um dublado que a pessoa já tinha fica onde está.
+        self.assertLessEqual(sonarr.profiles[0]["cutoffFormatScore"], audio_rules.REJECT)
+
+    def test_profile_from_before_this_choice(self):
+        """Quem instalou antes tem um perfil sem nota nenhuma: ganha a regra, e só ela."""
+        def old(app, **changes):
+            app.profiles.append({"id": 1, "name": "Full HD (1080p)", "items": ["as qualidades de antes"], "cutoff": 7,
+                                 "formatItems": [], "cutoffFormatScore": 0, "minFormatScore": 0} | changes)
+            arr.ensure_profile(app, "1080p", "original", "pt-BR")
+            return app.profiles
+        sonarr = self.app("sonarr")
+        profile, = old(sonarr)
+        self.assertEqual((profile["items"], profile["cutoff"]), (["as qualidades de antes"], 7))
+        self.assertEqual([(f["name"], f["score"]) for f in profile["formatItems"]], [("Sem o áudio original", -10000)])
+        self.assertEqual(profile["cutoffFormatScore"], -10000)  # nada que já está na biblioteca é trocado
+        self.assertEqual(old(self.app("radarr"))[0]["formatItems"], [])
+        # Uma pontuação feita pela pessoa fica como está.
+        mine = [{"format": 1, "name": "Minha regra", "score": 50}]
+        for changes in ({"formatItems": mine}, {"cutoffFormatScore": 500}):
+            app = self.app("sonarr")
+            self.assertEqual(old(app, **changes)[0] | changes, app.profiles[0])
+            self.assertEqual(app.formats, [])
+
+    def test_dubbed_comes_before_resolution(self):
+        for name, brazil in (("radarr", 30), ("sonarr", 33)):
+            app = self.ready(name, "dubbed")
+            arr.ensure_profile(app, "2160p", "dubbed", "pt-BR")
+            self.assertEqual(len(app.formats), 6)  # as regras de idioma são as mesmas; muda a da resolução
+            spoken = [s["fields"][0]["value"] for s in app.formats[0]["specifications"]]
+            self.assertEqual(spoken[:2], [brazil, 18])
+            for profile, sharpest, accepted in zip(app.profiles, (1080, 2160), (5, 4)):
+                self.assertEqual({f["name"]: f["score"] for f in profile["formatItems"] if f["score"]}, {
+                    "Áudio em português": 100, "Áudio em português, pelo nome": 100, "Áudio em português, provável": 90,
+                    "Outro idioma": -10000, f"Resolução {sharpest}p": 20})
+                chosen = [i for i in profile["items"] if i["allowed"]]
+                self.assertEqual([(i["id"], len(i["items"])) for i in chosen], [(profile["cutoff"], accepted)])
+                self.assertNotIn(chosen[0]["id"], [i.get("id") for i in profile["items"][:-1]])
+                self.assertEqual(profile["cutoffFormatScore"], 120)
+            self.assertEqual(app.profiles[0].get("language", {}).get("name"), "Any" if name == "radarr" else None)
+
+    def test_dubbed_scores(self):
+        brazil, english = ["Portuguese (Brazil)"], ["English"]
+        for name in ("radarr", "sonarr"):
+            app = self.ready(name, "dubbed")
+            for title, heard, expected in (
+                    ("Filme 2023 1080p Dublado", brazil, 120), ("Filme 2023 1080p Dublado e Legendado", brazil, 120),
+                    ("Filme.2023.PT-BR.1080p", english, 120), ("Filme.2023.PT-BR.1080p", brazil, 120),
+                    ("Filme 2023 1080p DUAL 5.1", english, 110), ("Filme 2023 Dual Áudio 1080p", english, 110),
+                    ("Filme 2002 Nacional 1080p", ["Portuguese"], 120), ("Serie.S01E01.DUAL.1080p", english, 110),
+                    ("Filme 2023 1080p Legendado PT-BR", english, 20), ("Filme 2023 1080p PT-BR Subs", brazil, 20),
+                    ("Filme 2023 1080p Portuguese ENG Subs", brazil, 20), ("Movie.2023.1080p.WEB-DL", english, 20),
+                    ("Dual.2022.1080p.WEB-DL", english, 20), ("Individual.2020.1080p", english, 20),
+                    ("International.2020.1080p", english, 20), ("The.Italian.Job.2003.1080p", english, 20),
+                    ("Movie 2023 1080p Dual Audio Hindi English", ["Hindi", "English"], 20),
+                    ("Movie.2023.FRENCH.1080p", ["French"], -9980), ("Movie.2023.1080p.Hindi.ESubs", ["Hindi"], -9980)):
+                self.assertEqual(self.points(app, title, heard), expected, (name, title))
+            for title, heard, expected in (
+                    ("[Grupo] Anime - 01 [1080p][ENG][POR-BR][SPA-LA]", ["English", "Spanish"], 20),
+                    ("[Grupo] Anime - 01 [1080p][PT-BR]", brazil, 20), ("[Grupo] Anime - 01 [Dual]", ["Japanese"], 20),
+                    ("[Grupo] Anime - 01 [Dublado]", brazil, 120), ("Anime S01E01 Dual-Audio 1080p", ["Japanese"], 20),
+                    ("[Grupo] Anime - 01 [English Dub]", english, -9980), ("Anime S01E01 English Dub", english, -9980),
+                    ("[Grupo] Anime - 01 [Dual Audio][Eng Dub]", english, 20),
+                    ("Anime S01E01 1080p English Subbed", english, 20)):
+                self.assertEqual(self.points(app, title, heard, "Japanese"), expected, (name, title))
+
+    def test_original_refuses_only_what_the_name_says(self):
+        app = self.ready("sonarr", "original")
+        for title, heard, accepted in (
+                ("Serie S01E01 1080p Dublado", ["Portuguese (Brazil)"], False),
+                ("Serie S01E01 1080p Dual Áudio Dublado", ["Portuguese (Brazil)"], True),
+                ("Serie S01E01 1080p Legendado PT-BR", ["Portuguese (Brazil)"], True),
+                ("Serie.S01E01.FRENCH.1080p", ["French"], False), ("Serie.S01E01.1080p.ENG.FRE.Subs", ["French"], True),
+                ("Serie.S01E01.FRENCH.ENGLISH.1080p", ["French", "English"], True),
+                ("Serie.S01E01.1080p.WEB-DL", ["French"], True)):  # um arquivo com a etiqueta errada
+            self.assertEqual(self.points(app, title, heard) >= 0, accepted, title)
+
+    def test_wrong_tags_do_not_download_the_same_release_again(self):
+        """Depois de baixado, o arquivo não pode valer menos que o lançamento, ou o app o buscaria de novo."""
+        names = [("Filme.2023.1080p.WEB-DL", ["English"]), ("Filme 2023 1080p Dublado", ["Portuguese (Brazil)"]),
+                 ("Filme 2023 720p Dublado", ["Portuguese (Brazil)"]), ("Filme 2023 1080p DUAL", ["English"]),
+                 ("Filme.2023.PORTUGUESE.1080p", ["Portuguese"]), ("Filme.2023.PT-BR.1080p", ["Portuguese (Brazil)"]),
+                 ("Filme 2023 1080p Legendado PT-BR", ["Portuguese (Brazil)"]), ("Filme 2002 Nacional", ["English"]),
+                 ("Filme.2023.1080p.Portuguese.Subs", ["Portuguese"]), ("Serie.S01E01.MULTi.1080p", ["English"])]
+        for name in ("radarr", "sonarr"):
+            app = self.ready(name, "dubbed")
+            for title, read in names:
+                size = 720 if "720p" in title else 1080
+                release = self.points(app, title, read, resolution=size)
+                for tags in (["English"], ["French"], ["Portuguese"], ["Portuguese (Brazil)", "English"], read):
+                    self.assertGreaterEqual(self.points(app, title, tags, resolution=size), release, (name, title, tags))
+
+    def test_other_languages(self):
+        for name in ("radarr", "sonarr"):
+            spanish, english = self.ready(name, "dubbed", "es-ES"), self.ready(name, "dubbed", "en-US")
+            for app, title, heard, original, expected in (
+                    (spanish, "Pelicula 2023 Castellano 1080p", ["Spanish"], "English", 120),
+                    (spanish, "Pelicula.2023.Latino.1080p", ["Spanish (Latino)"], "English", 120),
+                    (spanish, "Pelicula 2023 DUAL 1080p", ["English"], "English", 110),
+                    (spanish, "Movie.2023.1080p.Spanish.Subs", ["Spanish"], "English", 20),
+                    (spanish, "Filme 2023 1080p Dublado", ["Portuguese (Brazil)"], "English", 20),
+                    (english, "Anime S01E01 1080p Dual-Audio", ["Japanese"], "Japanese", 110),
+                    (english, "[Group] Anime - 01 [Dual Audio]", ["Japanese"], "Japanese", 110),
+                    (english, "Anime S01E01 1080p English Dub", ["English"], "Japanese", 120),
+                    (english, "Anime S01E01 1080p", ["Japanese"], "Japanese", 20)):
+                self.assertEqual(self.points(app, title, heard, original), expected, (name, title))
+
+    def test_choice_is_validated(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(system, "SYSTEM_DIRS", []):
+            store = Store(d + "/state")
+            body = {"paths": {"data": d + "/data", "appdata": d + "/appdata"}, "username": "ana", "password": "x" * 12}
+            for given, expected in (({}, "original"), ({"audio": "dubbed"}, "dubbed"), ({}, "dubbed"),
+                                    ({"audio": "outro"}, "dubbed"), ({"audio": "original"}, "original")):
+                self.assertEqual(settings.apply(store, {**body, **given})["audio"], expected)
+
+    def test_jellyfin_preferences_are_only_touched_when_the_choice_changes(self):
+        for applied, audio, expected in ((None, "original", "original"),
+                                         ({"quality": "1080p"}, "original", None),  # instalado antes da escolha
+                                         ({"quality": "1080p"}, "dubbed", "dubbed"), ({"audio": "dubbed"}, "dubbed", None),
+                                         ({"audio": "dubbed"}, "original", "original")):
+            inst = installer.Installer.__new__(installer.Installer)
+            inst.store = types.SimpleNamespace(applied=applied, secret=lambda name: "x")
+            with mock.patch.object(installer.jellyfin, "configure") as configure:
+                inst.step_jellyfin(config(audio=audio))
+            self.assertEqual(configure.call_args.args[-1], expected, (applied, audio))
+
+
+class JellyfinTest(Case):
+    def test_waits_for_the_real_server(self):
+        """Enquanto liga, um servidor provisório diz que a configuração inicial falta, mesmo que já tenha sido feita."""
+        down, temporary = WizardError("app_unreachable"), {"version": "12", "startupWizardCompleted": False}
+        for done, checked in ((True, "/health"), (False, "/Startup/Configuration")):
+            answers = {"/System/Info/Public": [down, temporary, temporary, {"StartupWizardCompleted": done}],
+                       checked: [down, {}], "/Startup/User": [{}], "/Library/VirtualFolders": [[]],
+                       "/System/Configuration/encoding": [{}]}
+            posted = []
+
+            def get(client, path, **kw):
+                answer = answers[path].pop(0)
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+
+            def post(client, path, body=None, **kw):
+                posted.append(path)
+                return {"AccessToken": "x"}
+            with mock.patch.multiple(jellyfin.Client, get=get, post=post), mock.patch("time.sleep"):
+                jellyfin.configure(1, "dono", "senha", "pt-BR", {}, "none", None)
+            self.assertEqual(any(p.startswith("/Startup/") for p in posted), not done)
+            self.assertEqual((answers["/System/Info/Public"], answers[checked]), ([], []))
 
 
 class AnimeTest(Case):
@@ -160,7 +377,7 @@ class AnimeTest(Case):
                     ({"sonarr": both["sonarr"]}, "/data/animes", [("/data/shows", "/data/animes")]),
                     (both, None, [("/data/shows", "/data/shows"), ("/data/animes", "/data/animes")])):
                 sent.clear()
-                seerr.configure(1, "ana", "x", "pt-BR", "1080p", arrs, folder)
+                seerr.configure(1, "ana", "x", "pt-BR", "Full HD (1080p)", arrs, folder)
                 self.assertEqual([(b["activeDirectory"], b["activeAnimeDirectory"]) for b in sent["/settings/sonarr"]], expected)
 
 
@@ -645,6 +862,7 @@ class TextsTest(Case):
         self.assertEqual([c for c in codes if "error." + c not in texts], [])
         script = "".join(f.read_text() for f in (root / "web").glob("*.js"))
         self.assertEqual([k for k in set(re.findall(r'\bt\("([^"$]+)"', script)) | {"quality." + q + s for q in QUALITIES for s in ("", "_hint")} | {
+            f"audio.{a}{s}" for a in AUDIO for s in ("", "_hint")} | {
             f"anime.{m}{s}" for m in ("shows", "folder", "server") for s in ("", "_hint")} | {
             f"{kind}.{k}" for kind in ("update", "restore") for k in ("title", "intro", "done", "failed")} if k not in texts], [])
 

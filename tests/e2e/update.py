@@ -78,7 +78,7 @@ class Scenario:
         assert self.api("POST", "/api/login", {"username": USER, "password": PASSWORD})["ok"]
 
     def versions(self):
-        jellyfin = Client("jellyfin", self.ports["jellyfin"]).wait("/System/Info/Public", 30)
+        jellyfin = Client("jellyfin", self.ports["jellyfin"]).wait("/System/Info/Public", 30, lambda i: "Version" in i)
         return self.sonarr.wait("/system/status", 30)["version"][:6], jellyfin["Version"]
 
     def tags(self):

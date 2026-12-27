@@ -40,6 +40,9 @@ QUALITIES = {
     "2160p": dict(profile="4K (2160p)", accept=[2160, 1080]),
 }
 
+# original: áudio original com legendas; dubbed: áudio no idioma da pessoa, quando existir.
+AUDIO = ["original", "dubbed"]
+
 # Provedores que o gluetun configura sozinho, e os protocolos que cada um aceita nele.
 # O CyberGhost fica de fora: exige um certificado por conta, além de usuário e senha.
 VPN_PROVIDERS = {
@@ -67,6 +70,11 @@ WIREGUARD_NEEDS = {
 
 def enabled_services(config):
     return [n for n, s in SERVICES.items() if not s.get("optional") or config["services"].get(n)]
+
+
+def profile_name(quality, audio):
+    """Cada combinação tem um perfil próprio: mudar a escolha não mexe no que já está na biblioteca."""
+    return QUALITIES[quality]["profile"] + (", dublado" if audio == "dubbed" else "")
 
 
 def libraries(config):

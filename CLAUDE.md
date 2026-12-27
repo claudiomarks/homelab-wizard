@@ -21,6 +21,7 @@ python3 tests/e2e/run.py --clean && tests/e2e/fake-vpn.sh down
 tests/e2e/install-in-container.sh 24.04      # e 22.04, 26.04
 python3 tests/e2e/browser.py /caminho/telas --vpn /caminho/wg.conf   # página inteira em um navegador
 python3 tests/e2e/update.py                  # ao mexer em atualização, backup ou volta; --part roda só um pedaço
+python3 tests/e2e/audio.py                   # ao mexer em perfis, regras de idioma ou preferências do Jellyfin; --tag develop testa a próxima versão dos apps
 python3 tests/e2e/providers.py               # ao mexer em provedores ou credenciais de VPN
 ```
 
@@ -53,8 +54,15 @@ python3 tests/e2e/providers.py               # ao mexer em provedores ou credenc
 
 - Com VPN, Deluge, Prowlarr e FlareSolverr usam `network_mode: service:gluetun`. Os outros containers os acham em `gluetun:<porta>`, e as portas são publicadas pelo gluetun.
 - Ligar ou desligar a VPN, ou trocar portas entre serviços, muda o dono de uma porta. O Docker recusa a troca a quente; por isso existe `release_ports()`.
-- Cada qualidade tem um perfil próprio no Sonarr e no Radarr. Não edite um perfil existente ao mudar a escolha: os títulos presos a ele seriam baixados de novo.
+- Cada par de qualidade e áudio tem um perfil próprio no Sonarr e no Radarr (`profile_name()`). Não edite um perfil existente ao mudar a escolha: os títulos presos a ele seriam baixados de novo. A única exceção é o perfil sem nota nenhuma, criado antes da 0.5.0: ele ganha a regra de recusa, e só ela.
 - A ordem e os nomes das qualidades diferem entre Sonarr e Radarr (o Radarr não informa a resolução do DVD). Monte o perfil a partir de `/qualityprofile/schema`.
+- No perfil dublado, as qualidades aceitas ficam em um grupo só e a pontuação decide: dublagem vale mais que resolução. No legendado, a qualidade decide sozinha.
+- Sonarr e Radarr reconhecem "Dublado" e "Portuguese" no nome de um lançamento, mas não "Dual" nem "Nacional". As expressões que completam isso ficam em `apps/audio_rules.py`. Os números dos idiomas mudam de um app para o outro: procure pelo nome em `/language`.
+- Os dois apps pontuam também o arquivo já baixado, pelas etiquetas de áudio dele, que podem estar erradas. Se um lançamento valer mais pelo nome do que o arquivo que ele traz, o app o baixa de novo, sem fim. Ao mexer nas regras de áudio, mantenha essa garantia; há testes para ela.
+- O perfil do Radarr tem campo de idioma, e o de fábrica recusa o que não for o original; o Sonarr não tem, e por isso ganha a regra "Sem o áudio original". A nota de corte dela é a mais baixa possível, para nunca trocar um arquivo que já está na biblioteca.
+- Uma regra do Sonarr ou do Radarr combina tipos diferentes com E e o mesmo tipo com OU. Condição negada precisa de `required`.
+- O Jellyfin aceita `OriginalLanguage` como idioma de áudio preferido. As preferências só são escritas quando a escolha muda: a pessoa pode ter ajustado as dela.
+- A lista pública do Prowlarr não tem sites em português (dezembro de 2026).
 - O Seerr nunca escolhe entre dois Sonarr: pedidos de anime vão para o servidor padrão. Dentro dele, separa pela palavra-chave de anime do TMDB e usa `activeAnimeDirectory`.
 - Animes têm três modos: `anime_folder` (pasta própria no Sonarr comum), `services.sonarr_anime` (segundo Sonarr) ou nenhum. `libraries()` traduz isso em pastas, com a chave `sonarr_anime` nos dois primeiros.
 - Opção nova na configuração entra em `DEFAULT_CONFIG`: instalações e backups antigos não a têm e são completados por ele.
@@ -66,6 +74,7 @@ python3 tests/e2e/providers.py               # ao mexer em provedores ou credenc
 - `docker compose pull --policy missing` baixa `latest` de novo mesmo assim; por isso `step_pull` procura o que falta por conta própria.
 - Atualizar move as tags `latest` locais, que outras stacks da máquina podem usar. Nos testes, `run.py --clean` as restaura.
 - Voltar é apontar `latest` para a imagem antiga. Ela fica guardada com a marca `homelab-wizard-backup/<projeto>-<serviço>:<id>`.
+- Enquanto liga ou converte o banco de dados, o Jellyfin responde por um servidor provisório: `/System/Info/Public` vem com os nomes em minúscula e diz sempre que falta a configuração inicial, e o `/health` devolve 200. Use `jellyfin.wait_ready()`.
 - O Jellyfin pode levar 40 s ou mais para desligar, porque otimiza o banco de dados. Não diminua o limite do `stop`.
 - Ao voltar, a pasta do serviço é trocada inteira: um `-wal` da versão nova ao lado do banco antigo o corromperia.
 - O Watchtower usa escopo próprio para nunca atualizar containers de outras stacks.

@@ -1,4 +1,3 @@
-from ..catalog import QUALITIES
 from ..errors import WizardError
 from .arr import Arr
 from .http import Client
@@ -6,16 +5,16 @@ from .http import Client
 JELLYFIN = 2  # MediaServerType.JELLYFIN
 
 
-def _target(name, quality, key, folder, port, external):
+def _target(name, wanted, key, folder, port, external):
     profiles = Arr(name, external, key).get("/qualityprofile")
-    profile = next((p for p in profiles if p["name"] == QUALITIES[quality]["profile"]), profiles[0])
+    profile = next((p for p in profiles if p["name"] == wanted), profiles[0])
     return {"hostname": name, "port": port, "apiKey": key, "useSsl": False, "baseUrl": "",
             "activeProfileId": profile["id"], "activeProfileName": profile["name"], "activeDirectory": folder,
             "is4k": False, "tags": [], "syncEnabled": True, "preventSearch": False}
 
 
-def configure(port, username, password, language, quality, arrs, anime_folder=None):
-    """`arrs`: {nome: (chave, pasta, porta interna, porta publicada)}.
+def configure(port, username, password, language, profile, arrs, anime_folder=None):
+    """`arrs`: {nome: (chave, pasta, porta interna, porta publicada)}; `profile`: nome do perfil dos pedidos.
 
     `anime_folder`: pasta do Sonarr comum para onde vão os pedidos de anime; o Seerr reconhece um
     anime pela palavra-chave dele no TMDB.
@@ -40,7 +39,7 @@ def configure(port, username, password, language, quality, arrs, anime_folder=No
             if current:
                 api.request("DELETE", f"/settings/{kind}/{current['id']}")
             continue
-        body = {"name": label, "isDefault": name != "sonarr_anime", **_target(name, quality, *arrs[name])}
+        body = {"name": label, "isDefault": name != "sonarr_anime", **_target(name, profile, *arrs[name])}
         if kind == "radarr":
             body["minimumAvailability"] = "released"
         else:

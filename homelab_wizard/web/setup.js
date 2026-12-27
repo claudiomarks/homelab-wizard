@@ -106,6 +106,8 @@ export function setup(root, system, { onInstall, onCancel }) {
     return mountpoint === "/" ? "/srv/media" : `${mountpoint}/data`;
   }
 
+  let dropFacts = () => {};
+
   function drawMedia(fail) {
     const path = el("input", { type: "text", value: config.paths.data, spellcheck: "false", autocomplete: "off" });
     const facts = el("div", { class: "stack" });
@@ -113,6 +115,7 @@ export function setup(root, system, { onInstall, onCancel }) {
     const others = el("div", { class: "stack" });
 
     let latest = 0;
+    dropFacts = () => { latest++; facts.replaceChildren(); };
     async function check() {
       const mine = ++latest;
       facts.replaceChildren();
@@ -186,7 +189,12 @@ export function setup(root, system, { onInstall, onCancel }) {
 
   async function leaveMedia() {
     if (!config.paths.data) return t("media.required");
-    storage = await api("POST", "/api/storage", config.paths);
+    try {
+      storage = await api("POST", "/api/storage", config.paths);
+    } catch (e) {
+      dropFacts(); // o mesmo erro já vai aparecer perto do botão
+      throw e;
+    }
   }
 
   // ------------------------------------------------------------ serviços
@@ -338,9 +346,14 @@ export function setup(root, system, { onInstall, onCancel }) {
       facts.replaceChildren(...[
         storage && note(count < 20 ? "" : "plain", t(count < 5 ? "quality.tight" : "quality.room", { size: size(storage.data.free), count: count.toLocaleString(document.documentElement.lang) })),
         config.quality === "2160p" && config.gpu === "none" && note("", t("quality.4k_cpu")),
-        editing && note("plain", t("quality.editing")),
       ].filter(Boolean));
     };
+    const audioNotes = el("div", { class: "stack" });
+    const explainAudio = () => audioNotes.replaceChildren(...[
+      config.audio === "dubbed" ? note("plain", t("audio.sites")) : !config.services.bazarr && note("", t("audio.no_bazarr")),
+      editing && note("plain", t("video.editing")),
+    ].filter(Boolean));
+    explainAudio();
     const gpu = drawGpu(update);
     update();
     return [
@@ -348,6 +361,11 @@ export function setup(root, system, { onInstall, onCancel }) {
         el("input", { type: "radio", name: "quality", checked: config.quality === q, onchange: () => { config.quality = q; update(); } }),
         el("span", { class: "text" }, el("strong", {}, t(`quality.${q}`)), el("span", { class: "hint" }, t(`quality.${q}_hint`)))))),
       facts,
+      el("section", { class: "stack" }, el("h2", {}, t("audio.title")), el("p", {}, t(editing ? "audio.intro_editing" : "audio.intro")),
+        el("div", { class: "choices", role: "radiogroup", "aria-label": t("audio.title") }, system.audio.map((a) => el("label", { class: "choice" },
+          el("input", { type: "radio", name: "audio", checked: config.audio === a, onchange: () => { config.audio = a; explainAudio(); } }),
+          el("span", { class: "text" }, el("strong", {}, t(`audio.${a}`)), el("span", { class: "hint" }, t(`audio.${a}_hint`)))))),
+        audioNotes),
       el("section", { class: "stack" }, el("h2", {}, t("gpu.title")), el("p", {}, t("gpu.intro")), gpu),
     ];
   }
@@ -412,7 +430,7 @@ export function setup(root, system, { onInstall, onCancel }) {
     const on = Object.entries(system.services).filter(([id, s]) => !s.optional || config.services[id]).map(([id]) => serviceName(id));
     const rows = [["step.media", config.paths.data], ["step.services", on.join(", ")], ["anime.title", t(`anime.${animeMode(config)}`)],
       ["step.vpn", config.vpn.enabled ? t(config.vpn.mode === "file" ? "review.vpn_file" : "review.vpn_provider", { name: t(`provider.${config.vpn.provider}`) }) : t("vpn.none")],
-      ["review.quality", t(`quality.${config.quality}`)], ["gpu.title", GPU_NAMES[config.gpu] || t("gpu.none")], ["step.account", config.username]];
+      ["review.quality", t(`quality.${config.quality}`)], ["review.audio", t(`audio.${config.audio}`)], ["gpu.title", GPU_NAMES[config.gpu] || t("gpu.none")], ["step.account", config.username]];
     return [
       el("dl", { class: "summary" }, rows.map(([label, value]) => [el("dt", {}, t(label)), el("dd", {}, value)])),
       el("details", {}, el("summary", {}, t("review.compose")), el("pre", { class: "code", tabindex: "0" }, preview)),

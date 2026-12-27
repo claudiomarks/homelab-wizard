@@ -1,6 +1,6 @@
 # Homelab Wizard
 
-Uma página web que monta um media server completo em um Ubuntu Server recém-instalado. Ela pergunta onde ficam as mídias, quais serviços você quer, em que qualidade baixar e como proteger os downloads. Depois instala tudo, conecta os serviços entre si e vira um painel.
+Uma página web que monta um media server completo em um Ubuntu Server recém-instalado. Ela pergunta onde ficam as mídias, quais serviços você quer, em que qualidade baixar, se você prefere dublado ou legendado e como proteger os downloads. Depois instala tudo, conecta os serviços entre si e vira um painel.
 
 ## Instalar
 
@@ -39,7 +39,8 @@ A configuração inclui:
 - login único em todos os serviços;
 - Deluge como cliente de download, com uma label por serviço;
 - pastas raiz, bibliotecas do Jellyfin e perfil de legendas;
-- perfil de qualidade no Sonarr, no Radarr e no Seerr;
+- perfil de qualidade e de idioma no Sonarr, no Radarr e no Seerr;
+- áudio e legenda preferidos no Jellyfin;
 - Prowlarr ligado a cada serviço, com os indexers públicos que você escolher;
 - aceleração de vídeo por NVIDIA, Intel ou AMD.
 
@@ -47,6 +48,12 @@ A configuração inclui:
 
 - **VPN:** com ela ligada, Deluge, Prowlarr e FlareSolverr usam a rede do Gluetun. Se o túnel cair, eles ficam sem internet e o resto continua funcionando.
 - **Qualidade:** HD (720p), Full HD (1080p) ou 4K (2160p). Se um título não existir na qualidade escolhida, vem a mais próxima abaixo, que é trocada quando a melhor aparecer. Cópias integrais de Blu-ray (remux) ficam de fora pelo tamanho. Mudar a escolha vale para os próximos títulos; os que já estão na biblioteca não são baixados de novo.
+- **Dublado ou legendado:** vale para os próximos títulos. O Jellyfin já abre cada um com o áudio e a legenda da sua escolha.
+  - *Legendado*, o padrão: áudio original, com legenda em português. Versões que só têm a dublagem são recusadas.
+  - *Dublado:* o áudio em português vale mais que a resolução. Se só houver o original, ele vem com legenda e é trocado quando a versão dublada aparecer.
+  - Dublado depende de onde você procura. Os sites brasileiros que o Prowlarr conhece quase sempre pedem conta; sem uma, espere achar poucos títulos. O Radarr pesquisa também pelo nome do filme em português, mas o Sonarr só acha séries e animes cujo lançamento usa o nome original ou em inglês.
+  - A preferência no Jellyfin vale para a conta criada na instalação e só é gravada quando a escolha muda: ajustes seus são respeitados. Em outras contas, escolha nas configurações do próprio Jellyfin.
+  - Quem instalou antes da versão 0.5.0 continua como estava. Quando você aplicar qualquer mudança pelo painel, o Sonarr passa a recusar versões só dubladas; o Jellyfin só muda se você trocar a escolha.
 - **Animes:** você escolhe entre três formas. Mudar depois vale para os próximos animes; os que já estão na biblioteca não são movidos.
   - *Junto das séries*, o padrão.
   - *Em pasta própria:* o Seerr reconhece os animes e os manda para a pasta certa, e o Jellyfin ganha a biblioteca Animes.
@@ -101,6 +108,7 @@ python3 tests/e2e/run.py --vpn /tmp/wg.conf --keep   # instalação real, em pro
 python3 tests/e2e/verify.py                      # confere cada serviço por dentro
 python3 tests/e2e/browser.py /tmp/telas          # percorre a página em um navegador e guarda as telas
 python3 tests/e2e/update.py                      # atualiza versões antigas reais, volta, quebra e derruba
+python3 tests/e2e/audio.py                       # o que "dublado" e "legendado" baixariam, com um site de busca falso
 python3 tests/e2e/providers.py                   # o gluetun aceita o que geramos para cada provedor?
 python3 tests/e2e/run.py --clean && tests/e2e/fake-vpn.sh down
 ```

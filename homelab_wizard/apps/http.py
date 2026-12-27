@@ -56,16 +56,19 @@ class Client:
     def put(self, path, body=None, **kw):
         return self.request("PUT", path, body, **kw)
 
-    def wait(self, path, timeout=150):
+    def wait(self, path, timeout=150, ready=lambda answer: True):
         """Espera o app responder; a primeira partida pode criar banco de dados."""
         deadline = time.monotonic() + timeout
         while True:
             try:
-                return self.get(path, timeout=5)
+                answer = self.get(path, timeout=5)
+                if ready(answer):
+                    return answer
             except WizardError:
-                if time.monotonic() > deadline:
-                    raise WizardError("app_timeout", 502, app=self.app)
-                time.sleep(1)
+                pass
+            if time.monotonic() > deadline:
+                raise WizardError("app_timeout", 502, app=self.app)
+            time.sleep(1)
 
 
 def _reason(raw):

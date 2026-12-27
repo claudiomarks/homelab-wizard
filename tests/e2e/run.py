@@ -9,6 +9,8 @@ import http.cookiejar
 import json
 import os
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import time
@@ -51,7 +53,13 @@ def restore_tags(before):
     """O Compose sempre rebaixa tags `latest`. Devolve as que outra stack daqui já usava."""
     for name, old in before.items():
         new = image_ids([name]).get(name)
-        if not image_ids([old]):  # voltar a um backup apaga a versão desfeita; o próximo teste baixa de novo
+        if not old:
+            # Não existia. Fica para o próximo teste, a não ser que seja uma versão antiga fazendo o papel de `latest`.
+            tags = subprocess.run(["docker", "image", "inspect", name, "--format", "{{len .RepoTags}}"],
+                                  capture_output=True, text=True).stdout
+            if new and int(tags) > 1:
+                subprocess.run(["docker", "rmi", name], capture_output=True)
+        elif not image_ids([old]):  # voltar a um backup apaga a versão desfeita; o próximo teste baixa de novo
             subprocess.run(["docker", "rmi", name], capture_output=True)
         elif new != old:
             subprocess.run(["docker", "tag", old, name], check=True)
@@ -75,11 +83,12 @@ class Sandbox:
     def __init__(self, project, base_port):
         self.project, self.port = project, base_port
         self.work = os.path.expanduser(f"~/.cache/homelab-wizard-e2e/{project}")
-        self.snapshot = f"{self.work}/images.json"
+        self.snapshot, self.pidfile = f"{self.work}/images.json", f"{self.work}/server.pid"
         self.server = None
 
     def clean(self):
         self.stop()
+        self.stop_kept()
         subprocess.run(["docker", "compose", "-p", self.project, "down", "-v", "--remove-orphans"], capture_output=True)
         # Marcas que os backups põem nas imagens; o `rmi` só apaga a imagem se ninguém mais a usa.
         tags = subprocess.run(["docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}", "--filter",
@@ -101,12 +110,29 @@ class Sandbox:
             self.server.wait()
             self.server = None
 
+    def stop_kept(self):
+        """Encerra o painel que um `--keep` deixou no ar, se o processo com aquele número ainda for ele."""
+        try:
+            with open(self.pidfile) as f:
+                pid = int(f.read())
+            with open(f"/proc/{pid}/cmdline") as f:
+                if f"{self.work}/state" not in f.read().split("\0"):
+                    return
+        except (OSError, ValueError):
+            return
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(100):
+            if not os.path.exists(f"/proc/{pid}"):
+                return
+            time.sleep(0.1)
+
     def start(self):
         """Sobe o assistente do zero e devolve o código de instalação."""
         self.clean()
         os.makedirs(self.work)
         with open(self.snapshot, "w") as f:
-            json.dump(image_ids([GLUETUN_IMAGE, *{s["image"] for s in SERVICES.values()}]), f)
+            names = [GLUETUN_IMAGE, *{s["image"] for s in SERVICES.values()}]
+            json.dump({name: None for name in names} | image_ids(names), f)
         wizard = [sys.executable, "-m", "homelab_wizard"]
         state = ["--state-dir", f"{self.work}/state"]
         code = subprocess.run([*wizard, "code", *state], cwd=ROOT, check=True, capture_output=True, text=True).stdout.strip()
@@ -114,11 +140,16 @@ class Sandbox:
         return code
 
     def serve(self, env=None):
+        with socket.socket() as probe:
+            if probe.connect_ex(("127.0.0.1", self.port)) == 0:
+                raise SystemExit(f"a porta {self.port} já está em uso; o teste falaria com outro programa")
         self.server = subprocess.Popen(
             [sys.executable, "-m", "homelab_wizard", "serve", "--state-dir", f"{self.work}/state", "--stack-dir", f"{self.work}/stack", "--project", self.project, "--port",
              str(self.port), "--host", "127.0.0.1", "--uid", str(os.getuid()), "--gid", str(os.getgid())],
             cwd=ROOT, env=env, start_new_session=True, stdout=subprocess.DEVNULL,
             stderr=open(f"{self.work}/server.log", "a"))
+        with open(self.pidfile, "w") as f:
+            f.write(str(self.server.pid))
         for _ in range(50):
             try:
                 Api(self.port)("GET", "/api/session")
@@ -132,6 +163,7 @@ def main():
     p.add_argument("--vpn")
     p.add_argument("--gpu", default="none")
     p.add_argument("--quality", default="1080p")
+    p.add_argument("--audio", choices=["original", "dubbed"], default="original")
     p.add_argument("--anime", choices=["shows", "folder", "server"], help="padrão: server, ou shows com --minimal")
     p.add_argument("--project", default="hwtest")
     p.add_argument("--base-port", type=int, default=28000)
@@ -155,7 +187,7 @@ def main():
         anime = a.anime or ("shows" if a.minimal else "server")
         config = {
             "language": "pt-BR", "timezone": "America/Sao_Paulo", "gpu": a.gpu, "ports": ports,
-            "quality": a.quality, "anime_folder": anime == "folder",
+            "quality": a.quality, "audio": a.audio, "anime_folder": anime == "folder",
             "paths": {"data": f"{work}/data", "appdata": f"{work}/appdata"},
             "services": {n: not a.minimal for n in ("lidarr", "bazarr")} | {"watchtower": False,
                                                                             "sonarr_anime": anime == "server"},

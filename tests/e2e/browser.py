@@ -88,9 +88,10 @@ class Page:
 
     def refused(self, name, text):
         self.click("Continuar")
-        alert = self.g.get_by_role("alert")
-        alert.wait_for()
-        self.check(name, text in alert.inner_text(), alert.inner_text())
+        self.g.get_by_role("alert").first.wait_for()
+        time.sleep(1)  # uma verificação em andamento não pode repetir a mensagem
+        shown = self.g.get_by_role("alert").all_inner_texts()
+        self.check(name, len(shown) == 1 and text in shown[0], shown)
 
     def pick(self, role, name, on=True):
         self.g.get_by_role(role, name=name).set_checked(on)
@@ -173,8 +174,19 @@ def flow(p):
     p.pick("radio", "Só o processador")
     p.pick("radio", "4K (2160p)")
     p.check("aviso de 4K sem placa", g.get_by_text("pode travar ao converter 4K").count() == 1)
-    p.shot("05-qualidade")
     p.pick("radio", "Full HD (1080p)")
+    p.check("legendado vem marcado", g.get_by_role("radio", name="Legendado").is_checked())
+    p.check("com o Bazarr, nada a avisar", g.get_by_text("Sem o Bazarr").count() == 0)
+    for on, warnings in ((False, 1), (True, 0)):
+        p.click("Serviços")
+        p.title("Quais serviços")
+        p.pick("checkbox", "Bazarr", on)
+        p.click("Vídeo e áudio")
+        p.title("Qual qualidade")
+        p.check(f"aviso de legendas com o Bazarr {'ligado' if on else 'desligado'}", g.get_by_text("Sem o Bazarr").count() == warnings)
+    p.pick("radio", "Dublado")
+    p.check("avisa que dublado depende de sites com conta", g.get_by_text("espere achar poucos títulos dublados").count() == 1)
+    p.shot("05-qualidade")
     if os.environ["GPU"]:
         p.pick("radio", "Usar a placa NVIDIA")
     p.click("Continuar")
@@ -186,7 +198,8 @@ def flow(p):
     g.get_by_label("Senha").fill(PASSWORD)
     p.click("Continuar")
     p.title("Tudo certo")
-    p.check("revisão mostra a qualidade", "Full HD (1080p)" in g.locator("dl.summary").inner_text())
+    summary = g.locator("dl.summary").inner_text()
+    p.check("revisão mostra qualidade e áudio", "Full HD (1080p)" in summary and "Dublado" in summary, summary)
     p.shot("06-revisao")
     p.click("Instalar")
     p.title("Montando")
@@ -195,6 +208,7 @@ def flow(p):
     p.installed("Onde procurar?")
 
     g.locator(".pick .choice").first.wait_for(timeout=60000)
+    p.check("explica onde achar dublados", g.get_by_text("Você escolheu ver dublado").count() == 1)
     p.shot("08-indexers")
     p.click("Ir para o painel")
     panel(p)
@@ -235,7 +249,10 @@ def change(p):
     p.click("Continuar")
     p.title("Qual qualidade")
     p.pick("radio", "4K (2160p)")
-    p.check("explica o que muda na biblioteca", g.get_by_text("continua na qualidade de antes").count() == 1)
+    p.check("lembra o áudio escolhido", g.get_by_role("radio", name="Dublado").is_checked())
+    p.check("avisa que o Jellyfin acompanha a mudança", g.get_by_text("Se você mudar a escolha").count() == 1)
+    p.pick("radio", "Legendado")
+    p.check("explica o que muda na biblioteca", g.get_by_text("continua como está").count() == 1)
     p.fits("qualidade no celular")
     p.shot("12-qualidade-celular")
     p.click("Continuar")

@@ -31,7 +31,7 @@ async function start(view, message) {
   const showSetup = () => setup(root, system, { onInstall: () => start("install"), onCancel: () => start("panel") });
   const showPanel = () => start("panel");
   if (view === "setup") return showSetup();
-  if (view === "indexers") return indexers(root, { onDone: showPanel });
+  if (view === "indexers") return indexers(root, { dubbed: system.config.audio === "dubbed", onDone: showPanel });
   if (view === "install" || session.running || ["failed", "reboot", "resume"].includes(session.phase) && view !== "panel") {
     const first = !session.installed;
     return installing(root, system, { onDone: (text) => start(first ? "indexers" : "panel", text), onChange: () => start("setup"), onPanel: showPanel });
