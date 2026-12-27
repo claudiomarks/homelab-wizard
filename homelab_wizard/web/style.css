@@ -164,6 +164,8 @@ dialog .list button:hover { background: var(--bench); }
   .brand { flex-basis: 100%; }
   .apps .state { flex: 1 0 7.5rem; }
   .choice .side { text-align: left; }
+  .choice.fold { flex-wrap: wrap; row-gap: 0; }
+  .choice.fold .side { flex-basis: 100%; padding-left: 2.075rem; }
   dl.summary { grid-template-columns: 1fr; gap: 0; }
   dl.summary dd { margin-bottom: .75rem; }
 }

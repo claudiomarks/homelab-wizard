@@ -3,6 +3,7 @@
 
 Não encosta em outras stacks: nada de container_name, portas altas em sequência e
 Watchtower desligado. Uso: run.py [--vpn arquivo.conf] [--gpu nvidia] [--quality 2160p] [--keep] [--minimal]
+Para as outras opções, run.py --help.
 """
 import argparse
 import http.cookiejar
@@ -162,7 +163,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--vpn")
     p.add_argument("--gpu", default="none")
-    p.add_argument("--quality", default="1080p")
+    p.add_argument("--quality", default="1080p", help="dos filmes")
+    p.add_argument("--series-quality", help="das séries e dos animes; padrão: a mesma dos filmes")
     p.add_argument("--audio", choices=["original", "dubbed"], default="original")
     p.add_argument("--anime", choices=["shows", "folder", "server"], help="padrão: server, ou shows com --minimal")
     p.add_argument("--project", default="hwtest")
@@ -187,7 +189,8 @@ def main():
         anime = a.anime or ("shows" if a.minimal else "server")
         config = {
             "language": "pt-BR", "timezone": "America/Sao_Paulo", "gpu": a.gpu, "ports": ports,
-            "quality": a.quality, "audio": a.audio, "anime_folder": anime == "folder",
+            "quality": a.quality, "series_quality": a.series_quality or a.quality, "audio": a.audio,
+            "anime_folder": anime == "folder",
             "paths": {"data": f"{work}/data", "appdata": f"{work}/appdata"},
             "services": {n: not a.minimal for n in ("lidarr", "bazarr")} | {"watchtower": False,
                                                                             "sonarr_anime": anime == "server"},

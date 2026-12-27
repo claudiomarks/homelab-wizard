@@ -13,8 +13,8 @@ def _target(name, wanted, key, folder, port, external):
             "is4k": False, "tags": [], "syncEnabled": True, "preventSearch": False}
 
 
-def configure(port, username, password, language, profile, arrs, anime_folder=None):
-    """`arrs`: {nome: (chave, pasta, porta interna, porta publicada)}; `profile`: nome do perfil dos pedidos.
+def configure(port, username, password, language, arrs, anime_folder=None):
+    """`arrs`: {nome: (perfil dos pedidos, chave, pasta, porta interna, porta publicada)}.
 
     `anime_folder`: pasta do Sonarr comum para onde vão os pedidos de anime; o Seerr reconhece um
     anime pela palavra-chave dele no TMDB.
@@ -39,7 +39,7 @@ def configure(port, username, password, language, profile, arrs, anime_folder=No
             if current:
                 api.request("DELETE", f"/settings/{kind}/{current['id']}")
             continue
-        body = {"name": label, "isDefault": name != "sonarr_anime", **_target(name, profile, *arrs[name])}
+        body = {"name": label, "isDefault": name != "sonarr_anime", **_target(name, *arrs[name])}
         if kind == "radarr":
             body["minimumAvailability"] = "released"
         else:

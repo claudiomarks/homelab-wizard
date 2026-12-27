@@ -54,6 +54,7 @@ python3 tests/e2e/providers.py               # ao mexer em provedores ou credenc
 
 - Com VPN, Deluge, Prowlarr e FlareSolverr usam `network_mode: service:gluetun`. Os outros containers os acham em `gluetun:<porta>`, e as portas são publicadas pelo gluetun.
 - Ligar ou desligar a VPN, ou trocar portas entre serviços, muda o dono de uma porta. O Docker recusa a troca a quente; por isso existe `release_ports()`.
+- `quality` é a qualidade dos filmes e `series_quality`, a das séries e dos animes; `quality_of()` diz qual vale em cada app. Até a 0.5.0 só existia `quality`, para tudo.
 - Cada par de qualidade e áudio tem um perfil próprio no Sonarr e no Radarr (`profile_name()`). Não edite um perfil existente ao mudar a escolha: os títulos presos a ele seriam baixados de novo. A única exceção é o perfil sem nota nenhuma, criado antes da 0.5.0: ele ganha a regra de recusa, e só ela.
 - A ordem e os nomes das qualidades diferem entre Sonarr e Radarr (o Radarr não informa a resolução do DVD). Monte o perfil a partir de `/qualityprofile/schema`.
 - No perfil dublado, as qualidades aceitas ficam em um grupo só e a pontuação decide: dublagem vale mais que resolução. No legendado, a qualidade decide sozinha.
@@ -65,7 +66,7 @@ python3 tests/e2e/providers.py               # ao mexer em provedores ou credenc
 - A lista pública do Prowlarr não tem sites em português (dezembro de 2026).
 - O Seerr nunca escolhe entre dois Sonarr: pedidos de anime vão para o servidor padrão. Dentro dele, separa pela palavra-chave de anime do TMDB e usa `activeAnimeDirectory`.
 - Animes têm três modos: `anime_folder` (pasta própria no Sonarr comum), `services.sonarr_anime` (segundo Sonarr) ou nenhum. `libraries()` traduz isso em pastas, com a chave `sonarr_anime` nos dois primeiros.
-- Opção nova na configuração entra em `DEFAULT_CONFIG`: instalações e backups antigos não a têm e são completados por ele.
+- Opção nova na configuração entra em `DEFAULT_CONFIG`: instalações e backups antigos não a têm e são completados por `state.complete()`. Se o padrão mudaria o que a pessoa já usa, copie ali o valor antigo.
 - O registro do GitHub recusa downloads de vez em quando ("retry-after"). Baixe imagens sempre por `insist()`.
 - Uma pasta que a imagem declara como volume e o compose não monta vira um volume anônimo, que sobra a cada `down`. Monte todas; o `verify.py` confere.
 - O gluetun termina quando recusa a configuração; `vpn_error()` mostra o motivo que ele deu.

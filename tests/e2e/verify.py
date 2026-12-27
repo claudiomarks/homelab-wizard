@@ -10,12 +10,12 @@ import uuid
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, ROOT)
-from homelab_wizard.apps.arr import Arr  # noqa: E402
+from homelab_wizard.apps.arr import LABEL, Arr  # noqa: E402
 from homelab_wizard.apps.bazarr import read_key  # noqa: E402
 from homelab_wizard.apps.deluge import Deluge  # noqa: E402
 from homelab_wizard.apps.http import Client  # noqa: E402
 from homelab_wizard.apps.jellyfin import CLIENT  # noqa: E402
-from homelab_wizard.catalog import libraries, profile_name  # noqa: E402
+from homelab_wizard.catalog import libraries, profile_name, quality_of  # noqa: E402
 from homelab_wizard.errors import WizardError  # noqa: E402
 from run import PASSWORD, USER  # noqa: E402
 
@@ -67,8 +67,8 @@ c = d.rpc("core.get_config")
 check("Deluge: pastas e porta", c["move_completed_path"] == "/data/torrents/complete" and not c["random_port"]
       and c["listen_ports"][0] == ((vpn and config["vpn"]["forwarded_port"]) or ports["torrent"]), c["listen_ports"])
 
-wanted_profile = profile_name(config["quality"], config["audio"])
 arrs = [n for n in ("sonarr", "sonarr_anime", "radarr", "lidarr") if n in ("sonarr", "radarr") or config["services"][n]]
+wanted = {}  # {app: nome do perfil escolhido}
 for name in arrs + ["prowlarr"]:
     app = Arr(name, ports[name], keys[name])
     check(f"{name}: exige login", rejects(lambda: Arr(name, ports[name], "x" * 32).get("/system/status")))
@@ -81,8 +81,10 @@ for name in arrs + ["prowlarr"]:
         app.post("/downloadclient/test", client | {"fields": [
             f | {"value": PASSWORD} if f["name"] == "password" else f for f in client["fields"]]})
         check(f"{name}: fala com o Deluge", True)
-        profile = next((p for p in app.get("/qualityprofile") if p["name"] == wanted_profile), None)
-        check(f"{name}: perfil de qualidade", name == "lidarr" or profile and profile["upgradeAllowed"], wanted_profile)
+        if name != "lidarr":
+            wanted[name] = profile_name(quality_of(config, name), config["audio"])
+            found = {p["name"]: p for p in app.get("/qualityprofile")}
+            check(f"{name}: perfil {wanted[name]}", wanted[name] in found and found[wanted[name]]["upgradeAllowed"], list(found))
         check(f"{name}: pasta raiz acessível", all(r["accessible"] for r in app.get("/rootfolder")))
 labels = d.rpc("label.get_labels")
 print("       labels no Deluge:", labels)
@@ -97,8 +99,7 @@ s = j.post("/Users/AuthenticateByName", {"Username": USER, "Pw": PASSWORD})
 j.headers["Authorization"] = f'{CLIENT}, Token="{s["AccessToken"]}"'
 libs = {l["Name"]: l["Locations"] for l in j.get("/Library/VirtualFolders")}
 # Desligar um serviço não apaga a biblioteca dele: os arquivos continuam no disco.
-wanted = set(libraries(config).values())
-check("Jellyfin: bibliotecas", wanted <= {p for l in libs.values() for p in l}, libs)
+check("Jellyfin: bibliotecas", set(libraries(config).values()) <= {p for l in libs.values() for p in l}, libs)
 prefers = s["User"]["Configuration"]
 check("Jellyfin: áudio e legenda", (prefers["AudioLanguagePreference"], prefers["SubtitleLanguagePreference"], prefers["SubtitleMode"])
       == ("por" if config["audio"] == "dubbed" else "OriginalLanguage", "por", "Smart"), prefers)
@@ -115,24 +116,30 @@ check("Seerr: inicializado e em português", e.get("/settings/public")["initiali
       and e.get("/settings/main")["locale"] == "pt-BR")
 check("Seerr: Radarr e Sonarr", len(e.get("/settings/radarr")) == 1
       and len(e.get("/settings/sonarr")) == 1 + ("sonarr_anime" in arrs))
-check("Seerr: pede na qualidade e no áudio escolhidos", all(x["activeProfileName"] == wanted_profile
-                                                         for k in ("radarr", "sonarr") for x in e.get(f"/settings/{k}")))
-sonarr = Arr("sonarr", ports["sonarr"], keys["sonarr"])
+used = {x["name"]: (x["activeProfileName"], x.get("activeAnimeProfileName", x["activeProfileName"]))
+        for k in ("radarr", "sonarr") for x in e.get(f"/settings/{k}")}
+check("Seerr: pede na qualidade e no áudio escolhidos", used == {LABEL[n]: (p, p) for n, p in wanted.items()}, used)
+sonarr, radarr = (Arr(n, ports[n], keys[n]) for n in ("sonarr", "radarr"))
 anime_folder = "/data/animes" if config["anime_folder"] else "/data/shows"
 check("Sonarr: pastas raiz", {"/data/shows", anime_folder} <= {r["path"].rstrip("/") for r in sonarr.get("/rootfolder")})
 # Pedidos de verdade, com os dados do TMDB; sem indexers, nada é baixado.
-for title, tmdb, tvdb, folder, kind in (("Frieren", 209867, 424536, anime_folder, "anime"),
-                                        ("Breaking Bad", 1396, 81189, "/data/shows", "standard")):
-    found = lambda: next((x for x in sonarr.get("/series") if x["tvdbId"] == tvdb), None)  # noqa: E731
-    if not found():
-        e.post("/request", {"mediaType": "tv", "mediaId": tmdb, "seasons": [1]})
-    for _ in range(30):
-        if found():
-            break
-        time.sleep(1)
-    series = found() or {}
-    check(f"pedido de {title} no Seerr vai para {folder}", series.get("path", "").startswith(folder + "/")
-          and series.get("seriesType") == kind, (series.get("path"), series.get("seriesType")))
+for title, app, id, tmdb, folder, kind in (("Frieren", sonarr, {"tvdbId": 424536}, 209867, anime_folder, "anime"),
+                                           ("Breaking Bad", sonarr, {"tvdbId": 81189}, 1396, "/data/shows", "standard"),
+                                           ("Oppenheimer", radarr, {"tmdbId": 872585}, 872585, "/data/movies", None)):
+    added = lambda: next((x for x in app.get("/movie" if app is radarr else "/series") if id.items() <= x.items()), None)  # noqa: E731
+    if not (item := added()):
+        e.post("/request", {"mediaType": "movie", "mediaId": tmdb} if app is radarr else
+               {"mediaType": "tv", "mediaId": tmdb, "seasons": [1]})
+        for _ in range(30):
+            if item := added():
+                break
+            time.sleep(1)
+        profiles = {p["id"]: p["name"] for p in app.get("/qualityprofile")}
+        check(f"pedido de {title} chega em {wanted[app.app]}", item and profiles[item["qualityProfileId"]] == wanted[app.app],
+              item and profiles[item["qualityProfileId"]])
+    item = item or {}
+    check(f"pedido de {title} no Seerr vai para {folder}", item.get("path", "").startswith(folder + "/")
+          and item.get("seriesType") == kind, (item.get("path"), item.get("seriesType")))
 check("Seerr: bibliotecas ligadas", all(l["enabled"] for l in e.get("/settings/jellyfin/library")))
 
 if config["services"]["bazarr"]:

@@ -19,7 +19,7 @@ import yaml
 from homelab_wizard import backup, compose, installer, server, settings, system, vpn
 from homelab_wizard.apps import arr, audio_rules, jellyfin, seerr
 from homelab_wizard.auth import Auth, hash_secret, new_setup_code, normalize_code
-from homelab_wizard.catalog import AUDIO, QUALITIES, WIREGUARD_NEEDS, libraries, profile_name
+from homelab_wizard.catalog import AUDIO, QUALITIES, SERVICES, WIREGUARD_NEEDS, libraries, profile_name
 from homelab_wizard.errors import WizardError
 from homelab_wizard.state import DEFAULT_CONFIG, Store, merge
 
@@ -112,7 +112,7 @@ class QualityTest(Case):
             self.assertEqual((end, len(items)), (cutoff, len(self.schema())))
 
     def test_defaults_and_old_installs(self):
-        self.assertEqual(DEFAULT_CONFIG["quality"], "1080p")
+        self.assertEqual((DEFAULT_CONFIG["quality"], DEFAULT_CONFIG["series_quality"]), ("1080p", "1080p"))
         self.assertFalse(DEFAULT_CONFIG["services"]["sonarr_anime"])
         with tempfile.TemporaryDirectory() as d:
             store = Store(d)
@@ -120,6 +120,34 @@ class QualityTest(Case):
             again = Store(d).config
             self.assertEqual((again["quality"], again["services"]["sonarr_anime"]), ("1080p", True))
             self.assertEqual((again["anime_folder"], again["audio"]), (False, "original"))
+            # Quem escolheu 4K para tudo, quando a escolha era uma só, não pode perder o 4K das séries.
+            for saved, expected in (({"quality": "2160p"}, "2160p"), ({"quality": "2160p", "series_quality": "720p"}, "720p")):
+                store.set_config(saved)
+                again = Store(d).config
+                self.assertEqual((again["quality"], again["series_quality"]), ("2160p", expected))
+
+    def test_choices_are_validated(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(system, "SYSTEM_DIRS", []):
+            store = Store(d + "/state")
+            body = {"paths": {"data": d + "/data", "appdata": d + "/appdata"}, "username": "ana", "password": "x" * 12}
+            for given, expected in (({}, ("1080p", "1080p")), ({"quality": "2160p"}, ("2160p", "1080p")),
+                                    ({"series_quality": "720p"}, ("2160p", "720p")),
+                                    ({"quality": "8K", "series_quality": None}, ("2160p", "720p"))):
+                new = settings.apply(store, {**body, **given})
+                self.assertEqual((new["quality"], new["series_quality"]), expected)
+
+    def test_movies_and_series_apart(self):
+        inst = installer.Installer.__new__(installer.Installer)
+        inst.store = types.SimpleNamespace(secret=lambda name: dict.fromkeys(SERVICES, "k"))
+        chosen = config(quality="2160p", series_quality="720p", audio="dubbed", services={"sonarr_anime": True})
+        with mock.patch.object(installer.arr, "configure") as apps, mock.patch.object(installer.seerr, "configure") as requests:
+            for name in ("radarr", "sonarr", "sonarr_anime"):
+                inst.step_arr(chosen, name)
+            inst.step_seerr(chosen)
+        self.assertEqual({c.args[0]: c.args[4] for c in apps.call_args_list},
+                         {"radarr": "2160p", "sonarr": "720p", "sonarr_anime": "720p"})
+        self.assertEqual({name: a[0] for name, a in requests.call_args.args[4].items()}, {
+            "radarr": "4K (2160p), dublado", "sonarr": "HD (720p), dublado", "sonarr_anime": "HD (720p), dublado"})
 
 
 class AudioTest(Case):
@@ -374,7 +402,7 @@ class AnimeTest(Case):
                 new = settings.apply(store, {**body, **given})
                 self.assertEqual((new["anime_folder"], new["services"]["sonarr_anime"]), expected)
 
-    def test_seerr_sends_anime_to_its_folder(self):
+    def test_seerr_sends_each_request_to_its_place(self):
         sent = {}
 
         class Fake:
@@ -382,16 +410,19 @@ class AnimeTest(Case):
             def wait(self, path): return {"initialized": True, "mediaServerType": 2}
             def get(self, path): return {"initialized": True} if path.endswith("public") else []
             def post(self, path, body=None): sent.setdefault(path, []).append(body)
-        profiles = types.SimpleNamespace(get=lambda path: [{"id": 7, "name": "Full HD (1080p)"}])
-        both = {n: ("k", "/data/" + f, 1, 2) for n, f in (("sonarr", "shows"), ("sonarr_anime", "animes"))}
+        profiles = types.SimpleNamespace(get=lambda path: [{"id": 7, "name": "Full HD (1080p)"}, {"id": 8, "name": "4K (2160p)"}])
+        both = {n: ("Full HD (1080p)", "k", "/data/" + f, 1, 2) for n, f in (("sonarr", "shows"), ("sonarr_anime", "animes"))}
+        radarr = {"radarr": ("4K (2160p)", "k", "/data/movies", 1, 2)}
         with mock.patch.object(seerr, "Client", Fake), mock.patch.object(seerr, "Arr", lambda *a: profiles):
             for arrs, folder, expected in (
                     ({"sonarr": both["sonarr"]}, None, [("/data/shows", "/data/shows")]),
                     ({"sonarr": both["sonarr"]}, "/data/animes", [("/data/shows", "/data/animes")]),
                     (both, None, [("/data/shows", "/data/shows"), ("/data/animes", "/data/animes")])):
                 sent.clear()
-                seerr.configure(1, "ana", "x", "pt-BR", "Full HD (1080p)", arrs, folder)
+                seerr.configure(1, "ana", "x", "pt-BR", radarr | arrs, folder)
                 self.assertEqual([(b["activeDirectory"], b["activeAnimeDirectory"]) for b in sent["/settings/sonarr"]], expected)
+                self.assertEqual({b["activeProfileId"] for b in sent["/settings/radarr"]}, {8})
+                self.assertEqual({b[k] for b in sent["/settings/sonarr"] for k in ("activeProfileId", "activeAnimeProfileId")}, {7})
 
 
 class ComposeTest(Case):
@@ -726,14 +757,15 @@ class UpdateTest(Case):
         self.db.write_text("depois")
         manifest = pathlib.Path(inst.backups, saved["id"], "manifest.json")
         older = json.loads(manifest.read_text())
-        del older["config"]["anime_folder"]  # backup feito antes de a opção existir
+        del older["config"]["anime_folder"], older["config"]["series_quality"]  # backup de antes de as opções existirem
+        older["config"]["quality"] = "2160p"
         manifest.write_text(json.dumps(older))
         self.store.set_phase("done", applied=merge(self.store.applied, {"services": {"watchtower": True}}))
         inst.start_restore(saved["id"])
         self.assertIsNone(self.wait(inst))
         self.assertEqual((self.db.read_text(), self.running["sonarr"]), ("antes", "velha"))
         self.assertFalse(self.store.applied["services"]["watchtower"])
-        self.assertIs(self.store.config["anime_folder"], False)
+        self.assertEqual((self.store.config["anime_folder"], self.store.config["series_quality"]), (False, "2160p"))
         self.assertIn("rmi nova", self.commands)  # a versão desfeita não fica ocupando disco
 
         self.commands.clear()
@@ -874,7 +906,8 @@ class TextsTest(Case):
                                                                            "port_busy", "port_repeated"}
         self.assertEqual([c for c in codes if "error." + c not in texts], [])
         script = "".join(f.read_text() for f in (root / "web").glob("*.js"))
-        self.assertEqual([k for k in set(re.findall(r'\bt\("([^"$]+)"', script)) | {"quality." + q + s for q in QUALITIES for s in ("", "_hint")} | {
+        self.assertEqual([k for k in set(re.findall(r'\bt\("([^"$]+)"', script)) | {f"quality.{q}" for q in QUALITIES} | {
+            f"quality.{kind}{s}" for kind in ("movies", "series") for s in ("", "_fit", "_few", *("_" + q for q in QUALITIES))} | {
             f"audio.{a}{s}" for a in AUDIO for s in ("", "_hint")} | {
             f"anime.{m}{s}" for m in ("shows", "folder", "server") for s in ("", "_hint")} | {
             f"{kind}.{k}" for kind in ("update", "restore") for k in ("title", "intro", "done", "failed")} if k not in texts], [])

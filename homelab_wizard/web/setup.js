@@ -4,8 +4,11 @@ import { api, asyncButton, button, el, explain, field, note, serviceName, size, 
 import { rack } from "./rack.js";
 
 const DRAFT = "homelab-wizard-draft";
-// Tamanho típico de um filme de duas horas, no meio da faixa que o texto informa.
-const MOVIE_SIZE = { "720p": 4e9, "1080p": 9e9, "2160p": 27e9 };
+// Tamanho típico de um filme de duas horas e de um episódio de 50 minutos, no meio da faixa que o texto informa.
+const SIZES = {
+  movies: { "720p": 4e9, "1080p": 9e9, "2160p": 27e9 },
+  series: { "720p": 1.5e9, "1080p": 3e9, "2160p": 8e9 },
+};
 const ANIME_MODES = ["shows", "folder", "server"];
 const animeMode = (c) => (c.services.sonarr_anime ? "server" : c.anime_folder ? "folder" : "shows");
 const GPU_NAMES = { nvidia: "NVIDIA", intel: "Intel", amd: "AMD" };
@@ -13,7 +16,7 @@ const GPU_NAMES = { nvidia: "NVIDIA", intel: "Intel", amd: "AMD" };
 export function setup(root, system, { onInstall, onCancel }) {
   const editing = system.applied;
   const saved = !editing && JSON.parse(sessionStorage.getItem(DRAFT) || "null");
-  const config = saved || structuredClone(system.config);
+  const config = { ...structuredClone(system.config), ...saved }; // o rascunho pode ser de antes de uma opção existir
   if (!editing && !saved) {
     if (config.timezone === "Etc/UTC") config.timezone = system.timezone;
     config.gpu = system.gpus.find((g) => g.ready || g.vendor === "nvidia")?.vendor || "none";
@@ -340,34 +343,39 @@ export function setup(root, system, { onInstall, onCancel }) {
   // ------------------------------------------------------------ vídeo
 
   function drawVideo() {
-    const facts = el("div", { class: "stack" });
+    const warn = el("div");
     const update = () => {
-      const count = storage && Math.floor(storage.data.free / MOVIE_SIZE[config.quality]);
-      facts.replaceChildren(...[
-        storage && note(count < 20 ? "" : "plain", t(count < 5 ? "quality.tight" : "quality.room", { size: size(storage.data.free), count: count.toLocaleString(document.documentElement.lang) })),
-        config.quality === "2160p" && config.gpu === "none" && note("", t("quality.4k_cpu")),
-      ].filter(Boolean));
+      const heavy = config.gpu === "none" && [config.quality, config.series_quality].includes("2160p");
+      warn.replaceChildren(...(heavy ? [note("", t("quality.4k_cpu"))] : []));
     };
+    const room = (kind, q) => {
+      const count = Math.floor(storage.data.free / SIZES[kind][q]);
+      return t(`quality.${kind}_${count < 5 ? "few" : "fit"}`, { count: count.toLocaleString(document.documentElement.lang, { maximumSignificantDigits: 2 }) });
+    };
+    const choose = (kind, option) => el("section", { class: "stack" }, el("h2", {}, t(`quality.${kind}`)),
+      el("div", { class: "choices", role: "radiogroup", "aria-label": t(`quality.${kind}`) }, system.qualities.map((q) => el("label", { class: "choice fold" },
+        el("input", { type: "radio", name: option, checked: config[option] === q, onchange: () => { config[option] = q; update(); } }),
+        el("span", { class: "text" }, el("strong", {}, t(`quality.${q}`)), el("span", { class: "hint" }, t(`quality.${kind}_${q}`))),
+        storage && el("span", { class: "side" }, room(kind, q))))));
     const audioNotes = el("div", { class: "stack" });
     const explainAudio = () => audioNotes.replaceChildren(...[
       config.audio === "dubbed" ? note("plain", t("audio.sites")) : !config.services.bazarr && note("", t("audio.no_bazarr")),
-      editing && note("plain", t("video.editing")),
     ].filter(Boolean));
     explainAudio();
     const gpu = drawGpu(update);
     update();
     return [
-      el("div", { class: "choices" }, system.qualities.map((q) => el("label", { class: "choice" },
-        el("input", { type: "radio", name: "quality", checked: config.quality === q, onchange: () => { config.quality = q; update(); } }),
-        el("span", { class: "text" }, el("strong", {}, t(`quality.${q}`)), el("span", { class: "hint" }, t(`quality.${q}_hint`)))))),
-      facts,
+      editing && note("plain", t("video.editing")),
+      choose("movies", "quality"),
+      choose("series", "series_quality"),
+      warn,
       el("section", { class: "stack" }, el("h2", {}, t("audio.title")), el("p", {}, t(editing ? "audio.intro_editing" : "audio.intro")),
         el("div", { class: "choices", role: "radiogroup", "aria-label": t("audio.title") }, system.audio.map((a) => el("label", { class: "choice" },
           el("input", { type: "radio", name: "audio", checked: config.audio === a, onchange: () => { config.audio = a; explainAudio(); } }),
           el("span", { class: "text" }, el("strong", {}, t(`audio.${a}`)), el("span", { class: "hint" }, t(`audio.${a}_hint`)))))),
         audioNotes),
       el("section", { class: "stack" }, el("h2", {}, t("gpu.title")), el("p", {}, t("gpu.intro")), gpu),
-    ];
+    ].filter(Boolean);
   }
 
   function drawGpu(changed) {
@@ -430,7 +438,8 @@ export function setup(root, system, { onInstall, onCancel }) {
     const on = Object.entries(system.services).filter(([id, s]) => !s.optional || config.services[id]).map(([id]) => serviceName(id));
     const rows = [["step.media", config.paths.data], ["step.services", on.join(", ")], ["anime.title", t(`anime.${animeMode(config)}`)],
       ["step.vpn", config.vpn.enabled ? t(config.vpn.mode === "file" ? "review.vpn_file" : "review.vpn_provider", { name: t(`provider.${config.vpn.provider}`) }) : t("vpn.none")],
-      ["review.quality", t(`quality.${config.quality}`)], ["review.audio", t(`audio.${config.audio}`)], ["gpu.title", GPU_NAMES[config.gpu] || t("gpu.none")], ["step.account", config.username]];
+      ["review.movies", t(`quality.${config.quality}`)], ["review.series", t(`quality.${config.series_quality}`)],
+      ["review.audio", t(`audio.${config.audio}`)], ["gpu.title", GPU_NAMES[config.gpu] || t("gpu.none")], ["step.account", config.username]];
     return [
       el("dl", { class: "summary" }, rows.map(([label, value]) => [el("dt", {}, t(label)), el("dd", {}, value)])),
       el("details", {}, el("summary", {}, t("review.compose")), el("pre", { class: "code", tabindex: "0" }, preview)),

@@ -17,9 +17,9 @@ from . import backup, compose, settings, system
 from .apps import arr, bazarr, deluge, jellyfin, seerr
 from .auth import hash_secret
 from .catalog import (GLUETUN_IMAGE, SERVICES, TORRENT_DIRS, behind_vpn, enabled_services, internal_host,
-                      libraries, profile_name)
+                      libraries, profile_name, quality_of)
 from .errors import WizardError
-from .state import DEFAULT_CONFIG, merge, write_private
+from .state import complete, write_private
 
 NVIDIA_KEYRING = "/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg"
 NVIDIA_LIST = "/etc/apt/sources.list.d/nvidia-container-toolkit.list"
@@ -201,7 +201,7 @@ class Installer:
 
     def start_restore(self, backup_id):
         found = backup.load(self.backups, backup_id)
-        config = merge(DEFAULT_CONFIG, found["config"])  # o backup pode ser de antes de uma opção existir
+        config = complete(found["config"])
         # Ligado, o Watchtower traria de volta a versão que a pessoa acabou de desfazer.
         config["services"]["watchtower"] = False
         with self.lock:
@@ -482,7 +482,7 @@ class Installer:
         if name == "sonarr" and config["anime_folder"]:
             folders.append(libraries(config)["sonarr_anime"])
         arr.configure(name, config["ports"][name], self.store.secret("api_keys")[name],
-                      folders, config["quality"], config["audio"], config["language"],
+                      folders, quality_of(config, name), config["audio"], config["language"],
                       internal_host(config, "deluge"), config["username"], self.store.secret("app_password"))
 
     def step_prowlarr(self, config):
@@ -503,7 +503,7 @@ class Installer:
     def step_jellyfin(self, config):
         device = system.render_node(config["gpu"]) if config["gpu"] in ("intel", "amd") else None
         # Depois da instalação, a pessoa pode ter ajustado isto no próprio Jellyfin: só mexe se a escolha mudou.
-        before = self.store.applied and merge(DEFAULT_CONFIG, self.store.applied)["audio"]
+        before = self.store.applied and complete(self.store.applied)["audio"]
         jellyfin.configure(config["ports"]["jellyfin"], config["username"], self.store.secret("app_password"),
                            config["language"], libraries(config), config["gpu"], device,
                            config["audio"] if config["audio"] != before else None)
@@ -511,11 +511,11 @@ class Installer:
     def step_seerr(self, config):
         keys = self.store.secret("api_keys")
         folders = libraries(config)
-        arrs = {n: (keys[n], folders[n], SERVICES[n]["port"], config["ports"][n])
+        arrs = {n: (profile_name(quality_of(config, n), config["audio"]), keys[n], folders[n], SERVICES[n]["port"],
+                    config["ports"][n])
                 for n in ("radarr", "sonarr", "sonarr_anime") if n in enabled_services(config)}
         seerr.configure(config["ports"]["seerr"], config["username"], self.store.secret("app_password"),
-                        config["language"], profile_name(config["quality"], config["audio"]), arrs,
-                        folders["sonarr_anime"] if config["anime_folder"] else None)
+                        config["language"], arrs, folders["sonarr_anime"] if config["anime_folder"] else None)
 
 
 # ---------------------------------------------------------------- funções soltas

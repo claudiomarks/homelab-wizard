@@ -32,7 +32,7 @@ DEFAULT_PORTS = {**{name: s["host_port"] for name, s in SERVICES.items() if s["h
 LIBRARY = {"radarr": "movies", "sonarr": "shows", "sonarr_anime": "animes", "lidarr": "music"}
 TORRENT_DIRS = ["torrents", "torrents/incomplete", "torrents/complete"]
 
-# Qualidade dos filmes e séries. `accept`: resoluções aceitas, da desejada para as alternativas;
+# Qualidade do vídeo. `accept`: resoluções aceitas, da desejada para as alternativas;
 # uma alternativa só é baixada se a desejada não existir, e é trocada quando ela aparecer.
 QUALITIES = {
     "720p": dict(profile="HD (720p)", accept=[720, 576, 480]),
@@ -75,6 +75,11 @@ def enabled_services(config):
 def profile_name(quality, audio):
     """Cada combinação tem um perfil próprio: mudar a escolha não mexe no que já está na biblioteca."""
     return QUALITIES[quality]["profile"] + (", dublado" if audio == "dubbed" else "")
+
+
+def quality_of(config, service):
+    """Os filmes têm uma qualidade; as séries e os animes, outra."""
+    return config["quality" if service == "radarr" else "series_quality"]
 
 
 def libraries(config):

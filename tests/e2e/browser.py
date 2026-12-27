@@ -93,8 +93,13 @@ class Page:
         shown = self.g.get_by_role("alert").all_inner_texts()
         self.check(name, len(shown) == 1 and text in shown[0], shown)
 
-    def pick(self, role, name, on=True):
-        self.g.get_by_role(role, name=name).set_checked(on)
+    def pick(self, role, name, on=True, group=None):
+        place = self.g.get_by_role("radiogroup", name=group) if group else self.g
+        place.get_by_role(role, name=name).set_checked(on)
+
+    def picked(self, group):
+        """O começo da linha marcada em uma lista de opções."""
+        return self.g.get_by_role("radiogroup", name=group).locator("label:has(:checked) strong").inner_text()
 
     def fits(self, name):
         self.check(f"{name}: sem rolagem lateral", not self.g.evaluate("document.documentElement.scrollWidth > innerWidth"))
@@ -170,11 +175,16 @@ def flow(p):
     p.click("Continuar")
 
     p.title("Qual qualidade")
-    p.check("Full HD vem marcado", g.get_by_role("radio", name="Full HD (1080p)").is_checked())
+    kinds = ("Filmes", "Séries e animes")
+    p.check("Full HD vem marcado", [p.picked(k) for k in kinds] == ["Full HD (1080p)"] * 2)
+    p.check("cada linha diz quanto cabe", g.get_by_text(re.compile("^Cabem (menos|cerca) de")).count() == 6)
     p.pick("radio", "Só o processador")
-    p.pick("radio", "4K (2160p)")
-    p.check("aviso de 4K sem placa", g.get_by_text("pode travar ao converter 4K").count() == 1)
-    p.pick("radio", "Full HD (1080p)")
+    for kind in kinds:
+        p.pick("radio", "4K (2160p)", group=kind)
+        p.check(f"{kind}: aviso de 4K sem placa", g.get_by_text("pode travar ao converter 4K").count() == 1)
+        p.pick("radio", "Full HD (1080p)", group=kind)
+        p.check(f"{kind}: sem 4K, sem aviso", g.get_by_text("pode travar ao converter 4K").count() == 0)
+    p.pick("radio", "4K (2160p)", group="Filmes")
     p.check("legendado vem marcado", g.get_by_role("radio", name="Legendado").is_checked())
     p.check("com o Bazarr, nada a avisar", g.get_by_text("Sem o Bazarr").count() == 0)
     for on, warnings in ((False, 1), (True, 0)):
@@ -198,8 +208,8 @@ def flow(p):
     g.get_by_label("Senha").fill(PASSWORD)
     p.click("Continuar")
     p.title("Tudo certo")
-    summary = g.locator("dl.summary").inner_text()
-    p.check("revisão mostra qualidade e áudio", "Full HD (1080p)" in summary and "Dublado" in summary, summary)
+    summary = " ".join(g.locator("dl.summary").inner_text().split())
+    p.check("revisão mostra qualidade e áudio", "dos filmes 4K (2160p) Qualidade das séries Full HD (1080p) Áudio e legenda Dublado" in summary, summary)
     p.shot("06-revisao")
     p.click("Instalar")
     p.title("Montando")
@@ -231,7 +241,7 @@ def panel(p):
 
 
 def change(p):
-    """Muda a configuração pelo painel, no celular: separa o Sonarr de animes e escolhe 4K."""
+    """Muda a configuração pelo painel, no celular: separa o Sonarr de animes e baixa a qualidade das séries."""
     g = p.g
     p.click("Mudar configuração")
     p.title("Onde ficam")
@@ -248,7 +258,8 @@ def change(p):
     p.title("Como proteger")
     p.click("Continuar")
     p.title("Qual qualidade")
-    p.pick("radio", "4K (2160p)")
+    p.check("lembra as duas qualidades", [p.picked(k) for k in ("Filmes", "Séries e animes")] == ["4K (2160p)", "Full HD (1080p)"])
+    p.pick("radio", "HD (720p)", group="Séries e animes")
     p.check("lembra o áudio escolhido", g.get_by_role("radio", name="Dublado").is_checked())
     p.check("avisa que o Jellyfin acompanha a mudança", g.get_by_text("Se você mudar a escolha").count() == 1)
     p.pick("radio", "Legendado")

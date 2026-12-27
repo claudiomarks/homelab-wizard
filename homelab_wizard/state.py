@@ -16,7 +16,8 @@ DEFAULT_CONFIG = {
     "paths": {"data": "", "appdata": "/opt/appdata"},
     "services": {name: name not in ("sonarr_anime", "watchtower") for name in OPTIONAL},
     "anime_folder": False,  # animes em pasta própria, no Sonarr comum; não vale com o Sonarr Animes
-    "quality": "1080p",
+    "quality": "1080p",  # dos filmes
+    "series_quality": "1080p",  # das séries e dos animes
     "audio": "original",
     "ports": dict(DEFAULT_PORTS),
     "vpn": {
@@ -60,13 +61,20 @@ def merge(base, extra):
     return out
 
 
+def complete(config):
+    """Uma configuração gravada por qualquer versão, com as opções que surgiram depois dela."""
+    if "quality" in config:  # até a 0.5.0, uma qualidade só valia para tudo
+        config = {"series_quality": config["quality"], **config}
+    return merge(DEFAULT_CONFIG, config)
+
+
 class Store:
     def __init__(self, directory):
         self.dir = os.path.abspath(directory)
         os.makedirs(self.dir, mode=0o700, exist_ok=True)
         self.lock = threading.RLock()
         self._state = self._read("state.json", {"phase": "setup", "config": {}, "applied": None})
-        self._state["config"] = merge(DEFAULT_CONFIG, self._state.get("config", {}))
+        self._state["config"] = complete(self._state.get("config", {}))
         self._secrets = self._read("secrets.json", {})
         keys = self._secrets.setdefault("api_keys", {})
         for name in API_KEY_SERVICES:

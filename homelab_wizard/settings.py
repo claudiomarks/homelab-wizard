@@ -72,10 +72,9 @@ def apply(store, body):
     new["timezone"] = zone
     if body.get("gpu") in ("none", "nvidia", "intel", "amd"):
         new["gpu"] = body["gpu"]
-    if body.get("quality") in QUALITIES:
-        new["quality"] = body["quality"]
-    if body.get("audio") in AUDIO:
-        new["audio"] = body["audio"]
+    for option, allowed in (("quality", QUALITIES), ("series_quality", QUALITIES), ("audio", AUDIO)):
+        if body.get(option) in allowed:
+            new[option] = body[option]
     new["paths"] = {k: system.clean_path(new["paths"].get(k)) for k in ("data", "appdata")}
     system.check_storage(**new["paths"])
     if store.applied and new["paths"]["appdata"] != store.applied["paths"]["appdata"]:

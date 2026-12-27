@@ -39,7 +39,7 @@ A configuração inclui:
 - login único em todos os serviços;
 - Deluge como cliente de download, com uma label por serviço;
 - pastas raiz, bibliotecas do Jellyfin e perfil de legendas;
-- perfil de qualidade e de idioma no Sonarr, no Radarr e no Seerr;
+- perfil de qualidade e de idioma no Sonarr, no Radarr e no Seerr, um para filmes e outro para séries;
 - áudio e legenda preferidos no Jellyfin;
 - Prowlarr ligado a cada serviço, com os indexers públicos que você escolher;
 - aceleração de vídeo por NVIDIA, Intel ou AMD.
@@ -47,7 +47,9 @@ A configuração inclui:
 ## Como funciona
 
 - **VPN:** com ela ligada, Deluge, Prowlarr e FlareSolverr usam a rede do Gluetun. Se o túnel cair, eles ficam sem internet e o resto continua funcionando.
-- **Qualidade:** HD (720p), Full HD (1080p) ou 4K (2160p). Se um título não existir na qualidade escolhida, vem a mais próxima abaixo, que é trocada quando a melhor aparecer. Cópias integrais de Blu-ray (remux) ficam de fora pelo tamanho. Mudar a escolha vale para os próximos títulos; os que já estão na biblioteca não são baixados de novo.
+- **Qualidade:** HD (720p), Full HD (1080p) ou 4K (2160p), uma para filmes e outra para séries e animes. Dá para ter filmes em 4K sem que as séries, que somam muitos episódios, ocupem o disco todo.
+  - Se um título não existir na qualidade escolhida, vem a mais próxima abaixo, que é trocada quando a melhor aparecer. Cópias integrais de Blu-ray (remux) ficam de fora pelo tamanho.
+  - Mudar a escolha vale para os próximos títulos. Os que já estão na biblioteca não são baixados de novo e seguem no perfil de antes, inclusive nos episódios novos de cada série. Para mudar um deles, troque o perfil no Radarr ou no Sonarr.
 - **Dublado ou legendado:** vale para os próximos títulos. O Jellyfin já abre cada um com o áudio e a legenda da sua escolha.
   - *Legendado*, o padrão: áudio original, com legenda em português. Versões que só têm a dublagem são recusadas.
   - *Dublado:* o áudio em português vale mais que a resolução. Se só houver o original, ele vem com legenda e é trocado quando a versão dublada aparecer.
