@@ -1,12 +1,14 @@
 """Executa a instalação em etapas que podem ser repetidas sem estragar o que já está pronto."""
 
 import collections
+import contextlib
 import http.client
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -19,6 +21,7 @@ from .auth import check_secret, hash_secret
 from .catalog import (GLUETUN_IMAGE, SERVICES, TORRENT_DIRS, behind_vpn, enabled_services, internal_host,
                       libraries, profile_name, quality_of)
 from .errors import WizardError
+from .guard import Guard
 from .state import complete, write_private
 
 NVIDIA_KEYRING = "/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg"
@@ -26,7 +29,7 @@ NVIDIA_LIST = "/etc/apt/sources.list.d/nvidia-container-toolkit.list"
 NVIDIA_REPO = "https://nvidia.github.io/libnvidia-container"
 BACKUP_IMAGES = "homelab-wizard-backup"
 CHECK_SECONDS = 180
-PULL_WAITS = (3, 10)
+PULL_WAITS = (3, 10, 30)
 # O Jellyfin otimiza o banco de dados ao desligar; matá-lo no meio estragaria a cópia limpa.
 STOP = ["--timeout", "120"]
 # Serviços com senha própria. O Deluge vem antes dos que entram nele; o Seerr usa a do Jellyfin.
@@ -44,6 +47,9 @@ class Installer:
         self.opt = options  # stack_dir, project, port
         self.lock = threading.Lock()
         self.thread = None
+        self.minding = False
+        self.leftover = False  # falta ver se algo ficou pela metade quando o servidor desligou
+        self.guard = Guard(store, self)
         self.kind = "install"
         self.steps = []
         self.log_lines = collections.deque(maxlen=2000)
@@ -56,16 +62,22 @@ class Installer:
             self.error = {"error": "interrupted", "params": {}}
         elif store.phase == "reboot" and store.get("boot_id") != boot_id():
             store.set_phase("resume")
-        elif store.get("job"):
-            self._recover(store.get("job"))
         else:
-            self.finish_password()
+            self.leftover = bool(store.applied)
 
     # ------------------------------------------------------------ utilidades
 
     @property
     def running(self):
         return bool(self.thread and self.thread.is_alive())
+
+    @property
+    def busy(self):
+        return self.running or self.minding
+
+    def refuse_if_busy(self):
+        if self.busy:
+            raise WizardError("install_running", 409)
 
     def log(self, text):
         for secret in self._sensitive():
@@ -186,8 +198,7 @@ class Installer:
 
     def start(self):
         with self.lock:
-            if self.running:
-                raise WizardError("install_running", 409)
+            self.refuse_if_busy()
             config = self.store.config
             if not config["paths"]["data"] or not config["username"] or not self.store.secret("app_password"):
                 raise WizardError("config_incomplete")
@@ -195,9 +206,9 @@ class Installer:
             self._launch("install", self.plan(config), config)
 
     def start_update(self, config):
+        self.guard.require(config)
         with self.lock:
-            if self.running:
-                raise WizardError("install_running", 409)
+            self.refuse_if_busy()
             if self.old_passwords:  # o backup guardaria serviços com senhas diferentes
                 raise WizardError("password_pending", 409)
             self._launch("update", ["update_pull", "backup", "start", "update_check"], config)
@@ -207,9 +218,11 @@ class Installer:
         config = complete(found["config"])
         # Ligado, o Watchtower traria de volta a versão que a pessoa acabou de desfazer.
         config["services"]["watchtower"] = False
+        for use in self.guard.missing(config):  # a pessoa pode ter trocado de disco depois porque aquele quebrou
+            config["paths"][use] = self.store.applied["paths"][use]
+        self.guard.require(config)
         with self.lock:
-            if self.running:
-                raise WizardError("install_running", 409)
+            self.refuse_if_busy()
             self.restoring = found
             self._launch("restore", ["restore", "start", "update_check"], config)
 
@@ -220,8 +233,8 @@ class Installer:
 
     def start_password(self, config, current, new):
         """Troca a senha deste painel e a de todos os serviços. Só começa se cada um puder receber a nova."""
-        if self.running:
-            raise WizardError("install_running", 409)
+        self.refuse_if_busy()
+        self.guard.require(config)
         names = self.with_password(config)
         silent = [n for n in names if not answers(config["ports"][n])]
         if silent:
@@ -235,8 +248,7 @@ class Installer:
                     raise
                 raise WizardError("password_unknown", 409, app=name)
         with self.lock:
-            if self.running:
-                raise WizardError("install_running", 409)
+            self.refuse_if_busy()
             backup.note_password(self.backups, self.store.secret("password_hash"))
             self.store.set_secrets(password_hash=hash_secret(new), app_password=new, old_passwords=old)
             self.store.set_setup_code(None)
@@ -244,11 +256,13 @@ class Installer:
 
     def finish_password(self):
         """Continua uma troca que parou no meio."""
+        config = self.store.applied
+        if self.old_passwords:
+            self.guard.require(config)
         with self.lock:
-            if self.running:
-                raise WizardError("install_running", 409)
+            self.refuse_if_busy()
             if self.old_passwords:
-                self._launch("password", self.with_password(self.store.applied), self.store.applied)
+                self._launch("password", self.with_password(config), config)
 
     def password_change(self, config, name, old, new):
         """Confere que o serviço pode receber a senha nova e devolve a função que faz a troca nele."""
@@ -262,11 +276,68 @@ class Installer:
         return arr.password_change(name, port, self.store.secret("api_keys")[name], username, new,
                                    internal_host(config, "deluge"))
 
+    def _unfinished(self):
+        """Continua o que estava em andamento quando o servidor desligou."""
+        job = self.store.get("job")
+        if job:
+            self._recover(job)
+        else:
+            self.finish_password()
+
     def _recover(self, job):
         """O servidor desligou com os serviços parados: termina ou desfaz o que estava em andamento."""
         if job["kind"] == "restore":
             return self.start_restore(job["id"])
-        self._launch("update", ["recover", "start", "update_check"], self.store.applied)
+        with self.lock:
+            self.refuse_if_busy()
+            self._launch("update", ["recover", "start", "update_check"], self.store.applied)
+
+    # Falta de um disco: quem decide quando parar e religar é guard.py.
+
+    @contextlib.contextmanager
+    def _minding(self):
+        """Nada pode começar no meio de uma parada por falta de disco."""
+        with self.lock:
+            self.refuse_if_busy()
+            self.minding = True
+        try:
+            yield
+        finally:
+            self.minding = False
+
+    def hold(self, names):
+        """Para estes serviços até o disco deles voltar."""
+        held = self.store.get("held") or []
+        if not set(names) <= set(held):
+            # Antes de parar: o Docker não religa sozinho o que foi parado, nem depois de um reinício.
+            with contextlib.suppress(OSError):  # com o disco do sistema cheio, parar é ainda mais urgente
+                self.store.set("held", sorted({*held, *names}))
+        on = names and [c["Service"] for c in self.containers()
+                        if c["Service"] in names and c["State"] in ("running", "restarting", "paused")]
+        if on:
+            print("um disco sumiu; parando:", *on, file=sys.stderr, flush=True)
+            with self._minding():
+                self.compose("stop", *STOP, *on, timeout=300)
+
+    def resume(self):
+        """Os discos estão no lugar: religa o que `hold` parou e continua o que ficou pela metade ao desligar o servidor."""
+        held = self.store.get("held")
+        if held and not (self.leftover and self.store.get("job")):  # uma atualização pela metade já termina ligando todos
+            off = {c["Service"]: c["ID"] for c in self.containers()
+                   if c["Service"] in held and c["State"] in ("created", "exited", "dead")}
+            if off:
+                print("o disco voltou; ligando:", *off, file=sys.stderr, flush=True)
+                with self._minding():
+                    if "gluetun" in off:  # recém-ligado, ele ainda não bloqueia a internet de quem usa a rede dele
+                        system.run(["docker", "start", off["gluetun"]], timeout=60, check=False)
+                        wait_healthy(lambda: off["gluetun"], 60)
+                    # `up` poderia trocar a versão de um serviço sem backup.
+                    system.run(["docker", "start", *off.values()], timeout=300)
+        if held:
+            self.store.set("held", None)
+        if self.leftover:
+            self._unfinished()
+            self.leftover = False
 
     def _job(self, job):
         """Registra em disco que os serviços estão parados por nossa causa; None encerra."""
@@ -378,17 +449,20 @@ class Installer:
                [data + path.removeprefix("/data") for path in libraries(config).values()]
 
     def step_folders(self, config):
-        uid, gid = config["puid"], config["pgid"]
+        for path in self._make_folders(config):
+            if not system.writable_by(path, config["puid"], config["pgid"]):
+                raise WizardError("path_not_writable", path=path, uid=config["puid"])
+
+    def _make_folders(self, config):
+        """Cria as pastas que faltam. Devolve as que os serviços precisam poder gravar."""
         appdata = config["paths"]["appdata"]
-        dirs = self.data_dirs(config)
-        app_dirs = [appdata] + [os.path.join(appdata, n) for n in enabled_services(config)
-                                if n not in ("flaresolverr", "watchtower")]
-        for path in system.make_dirs(dirs + app_dirs, uid, gid):
+        used = self.data_dirs(config) + [os.path.join(appdata, n) for n in enabled_services(config)
+                                         if n not in ("flaresolverr", "watchtower")]
+        tunnel = [os.path.join(appdata, "gluetun")] if config["vpn"]["enabled"] else []  # roda como root: não importa de quem é
+        for path in system.make_dirs([appdata, *used, *tunnel], config["puid"], config["pgid"]):
             self.log("+ " + path)
-        for path in dirs + app_dirs[1:]:
-            if not system.writable_by(path, uid, gid):
-                raise WizardError("path_not_writable", path=path, uid=uid)
         system.docker_waits_for(config["paths"].values())
+        return used
 
     def step_files(self, config):
         compose.write(self.opt.stack_dir, *self.build(config))
@@ -403,12 +477,20 @@ class Installer:
         self.use_images(self.running_images())
         missing = [n for n, s in self.build(config)[0]["services"].items() if not image_id(s["image"])]
         if missing:
-            insist(lambda: self.stream(self.compose_cmd("pull", *missing), timeout=3600))
+            self._download(missing)
+
+    def _download(self, names):
+        """Baixa as imagens destes serviços. Se o registro recusar alguma, pede uma por vez, para não repetir as que já vieram."""
+        try:
+            self.stream(self.compose_cmd("pull", *names), timeout=3600)
+        except WizardError:
+            for name in names:
+                insist(lambda: self.stream(self.compose_cmd("pull", name), timeout=3600))
 
     def step_update_pull(self, config):
         images = self.running_images()
         try:
-            insist(lambda: self.stream(self.compose_cmd("pull"), timeout=3600))
+            self._download(list(self.build(config)[0]["services"]))
         except WizardError:
             self.use_images(images)
             raise
@@ -452,6 +534,7 @@ class Installer:
 
     def step_restore(self, config):
         found = self.restoring
+        self._make_folders(config)  # se os ajustes mudaram de disco, falta o que não vai no backup
         backup.require_space(config["paths"]["appdata"], found["raw"])
         for service, i in found["images"].items():
             if not image_id(i["id"]):  # alguém limpou as imagens antigas; o registro costuma ter
@@ -505,6 +588,10 @@ class Installer:
         self._up(config)
 
     def _up(self, config):
+        applied = self.store.applied
+        if applied and applied["paths"] != config["paths"]:
+            # Se uma etapa seguinte falhar, os serviços já estarão nas pastas novas.
+            self.store.set("applied", {**applied, "paths": config["paths"]})
         try:
             self.stream(self.compose_cmd("up", "-d", "--remove-orphans"), timeout=600)
         except WizardError:

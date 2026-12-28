@@ -34,6 +34,11 @@ def torrent_port(config):
     return (config["vpn"]["enabled"] and config["vpn"].get("forwarded_port")) or config["ports"]["torrent"]
 
 
+def _folder(source, target):
+    """Sem isto, o Docker criaria a pasta que falta: com um disco fora do lugar, o serviço começaria do zero no do sistema."""
+    return {"type": "bind", "source": source, "target": target, "bind": {"create_host_path": False}}
+
+
 def _published(config, name):
     port = config["ports"].get(name)
     return [f"{port}:{SERVICES[name]['port']}"] if port else []
@@ -76,7 +81,7 @@ def build(config, project, vpn_env, api_keys):
             "cap_add": ["NET_ADMIN"],
             "devices": ["/dev/net/tun:/dev/net/tun"],
             "environment": gluetun_env,
-            "volumes": ["${APPDATA_DIR}/gluetun:/gluetun"],
+            "volumes": [_folder("${APPDATA_DIR}/gluetun", "/gluetun")],
             "ports": [p for n in enabled if behind_vpn(config, n) for p in _published(config, n)],
         }
 
@@ -85,9 +90,9 @@ def build(config, project, vpn_env, api_keys):
         s = common(name)
         if spec["image"].startswith("lscr.io/"):
             s["environment"] = ["PUID=${PUID}", "PGID=${PGID}", "TZ=${TZ}", "UMASK=002"]
-            s["volumes"] = [f"${{APPDATA_DIR}}/{name}:/config"]
+            s["volumes"] = [_folder(f"${{APPDATA_DIR}}/{name}", "/config")]
             if spec.get("data"):
-                s["volumes"].append("${DATA_DIR}:/data")
+                s["volumes"].append(_folder("${DATA_DIR}", "/data"))
         if name in api_keys:
             var = name.upper() + "_API_KEY"
             env[var] = api_keys[name]
@@ -107,7 +112,7 @@ def build(config, project, vpn_env, api_keys):
             s.update(environment=["LOG_LEVEL=info", "TZ=${TZ}"], volumes=[{"type": "tmpfs", "target": "/config"}])
         elif name == "seerr":
             s.update(init=True, user="${PUID}:${PGID}", environment=["TZ=${TZ}", "PORT=5055"],
-                     volumes=["${APPDATA_DIR}/seerr:/app/config"])
+                     volumes=[_folder("${APPDATA_DIR}/seerr", "/app/config")])
         elif name == "jellyfin":
             if config["gpu"] == "nvidia":
                 s["runtime"] = "nvidia"

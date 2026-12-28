@@ -63,8 +63,8 @@ A configuração inclui:
   - *Em pasta própria:* o Seerr reconhece os animes e os manda para a pasta certa, e o Jellyfin ganha a biblioteca Animes.
   - *Em um Sonarr separado:* para quem quer ajustes próprios. Em cada pedido no Seerr, é preciso escolher o servidor em "Avançado", e o Bazarr não busca legendas para ele.
 - **Pastas:** downloads e bibliotecas ficam sob a mesma raiz, montada como `/data` em todos os containers. Por isso os arquivos entram na biblioteca por hardlink, sem ocupar espaço em dobro.
-- **Discos:** a ferramenta monta discos já formatados e os registra em `/etc/fstab`, com cópia de segurança do arquivo. Ela nunca formata nem apaga.
-- **Queda de energia:** quando o servidor liga, os serviços voltam sozinhos. Se o disco das mídias demorar, o Docker espera por ele até um minuto e meio, para que nenhum serviço encontre a biblioteca vazia.
+- **Discos:** a ferramenta monta discos já formatados e os registra em `/etc/fstab`, com cópia de segurança do arquivo. Ela nunca formata nem apaga. Se você for formatar um disco para o servidor, prefira ext4: um NTFS pode precisar de reparo depois de uma queda de energia.
+- **Queda de energia:** quando o servidor liga, os serviços voltam sozinhos. Se o disco das mídias demorar, o Docker espera por ele até um minuto e meio, para que nenhum serviço encontre a biblioteca vazia. Se ele não aparecer, ver [Quando um disco some](#quando-um-disco-some).
 - **Atualizar:** o botão "Atualizar serviços" baixa as versões novas, para os serviços, faz um backup e só então atualiza. Se algo quebrar, "Voltar para este ponto" devolve as versões, os ajustes e as opções daquele momento. Ver [Backups](#backups).
 - **Stack:** os arquivos ficam em `/opt/stacks/media-server`. Se já existir uma stack ali que não foi criada por ela, a instalação para sem alterar nada.
 - **Repetição:** se uma etapa falhar, o botão "Tentar de novo" refaz as etapas sem perder o que já está pronto.
@@ -81,11 +81,24 @@ Antes de cada atualização, a ferramenta guarda em `/var/lib/homelab-wizard/bac
 
 Os backups ficam no mesmo servidor: protegem de uma atualização ruim, não de um disco com defeito. Eles contêm senhas e chaves, e só o root consegue lê-los.
 
+## Quando um disco some
+
+Um cabo solto, uma queda de energia ou um defeito podem tirar do ar o disco das mídias. Os serviços que dependem dele param, para que nenhum trabalhe com a biblioteca vazia, e o painel diz o que houve. Quando o disco volta, a ferramenta o monta e religa tudo sozinha. A biblioteca e os downloads continuam como estavam.
+
+- **O que para:** Deluge, Sonarr, Radarr, Lidarr, Bazarr e Jellyfin. O resto segue ligado. Se os ajustes dos serviços ficam em outro disco e é ele que some, param todos.
+- **Se o disco está conectado e não abre:** o painel mostra o motivo e, em discos NTFS ou ext4, o comando de reparo. Acontece quando a energia cai ou o cabo sai durante uma gravação, principalmente em discos NTFS, o formato do Windows. O que estava sendo gravado naquela hora pode se perder.
+  - *NTFS:* o comando faz só o básico. Para uma verificação completa, ligue o disco em um computador com Windows e use o `chkdsk`.
+  - *ext4:* o que for recuperado sem o nome vai para a pasta `lost+found` do disco.
+- **Se o disco quebrou:** monte outro e escolha a pasta nova em "Mudar configuração".
+- **Se você desmontou o disco:** ele continua desmontado até você clicar em "Montar o disco", reconectar o cabo ou reiniciar o servidor.
+- **Se você montou o disco à mão:** a ferramenta só monta de novo os que estão em `/etc/fstab`, como os que ela mesma montou. Um disco fora dali também some quando o servidor reinicia, e nesse caso ela só percebe a falta se a pasta deixar de existir.
+
 ## Avisos no celular
 
-O botão "Ativar avisos", no painel, faz o servidor avisar você de dois problemas:
+O botão "Ativar avisos", no painel, faz o servidor avisar você de três problemas:
 
 - **A VPN caiu:** o aviso sai uns 5 minutos depois, porque o Gluetun costuma reconectar sozinho antes disso. Quando ela volta, vem outro.
+- **Um disco sumiu:** o aviso sai em até dois minutos, e vem outro quando ele volta e os serviços ligam. Ver [Quando um disco some](#quando-um-disco-some).
 - **Um disco está quase cheio:** restam menos de 50 GB, ou menos de 10% em discos com menos de 500 GB. Vale para o disco das mídias e para o do sistema. O aviso só se repete se o espaço livre cair à metade ou se o disco voltar a encher depois de uma limpeza.
 
 Eles chegam pelo [ntfy](https://ntfy.sh), um aplicativo gratuito e de código aberto para Android e iPhone, sem cadastro. O painel mostra o que digitar no aplicativo.
@@ -134,18 +147,18 @@ Cada mudança passa pelos testes em máquinas do GitHub. Eles se repetem toda se
 python3 -m unittest discover -s tests            # rápido, sem Docker
 tests/e2e/install-in-container.sh 24.04          # install.sh em um Ubuntu com systemd
 tests/e2e/fake-vpn.sh up /tmp/wg.conf            # servidor WireGuard descartável
-python3 tests/e2e/vm.py 24.04 --vpn /tmp/wg.conf # do Ubuntu recém-instalado ao painel, em uma máquina virtual
+python3 tests/e2e/vm.py 24.04 --vpn /tmp/wg.conf # do Ubuntu recém-instalado ao painel, em uma máquina virtual que perde a energia e o disco
 python3 tests/e2e/run.py --vpn /tmp/wg.conf --keep   # instalação real, em projeto Docker separado
 python3 tests/e2e/verify.py                      # confere cada serviço por dentro
 python3 tests/e2e/browser.py /tmp/telas          # percorre a página em um navegador e guarda as telas
 python3 tests/e2e/update.py                      # atualiza versões antigas reais, volta, quebra e derruba
 python3 tests/e2e/audio.py                       # o que "dublado" e "legendado" baixariam, com um site de busca falso
 python3 tests/e2e/providers.py                   # o gluetun aceita o que geramos para cada provedor?
-python3 tests/e2e/alerts.py --vpn /tmp/wg.conf   # derruba a VPN, enche um disco e confere os avisos
+python3 tests/e2e/alerts.py --vpn /tmp/wg.conf   # derruba a VPN, enche um disco, some com as pastas e confere os avisos
 python3 tests/e2e/password.py                    # troca a senha de todos os serviços, com quedas no meio
 python3 tests/e2e/run.py --clean && tests/e2e/fake-vpn.sh down
 ```
 
-Os testes não cobrem a instalação do driver NVIDIA, discos físicos (só virtuais), a conexão com provedores de VPN reais, o Watchtower em uso nem a chegada de um aviso a um celular de verdade.
+Os testes não cobrem a instalação do driver NVIDIA, discos físicos (só virtuais), pastas da rede, a conexão com provedores de VPN reais, o Watchtower em uso nem a chegada de um aviso a um celular de verdade.
 
 A fonte Barlow é distribuída sob a [SIL Open Font License](homelab_wizard/web/fonts/OFL.txt).

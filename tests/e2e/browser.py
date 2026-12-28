@@ -398,6 +398,55 @@ def password(p):
     p.installed("Seu media server")
     p.check("e que ela voltou", g.get_by_text("A senha voltou a ser a que você usava").count() == 1)
     unfinished(p)
+    missing_disk(p)
+
+
+def missing_disk(p):
+    """O disco das mídias some e volta, com respostas inventadas; vm.py e alerts.py testam o caso real."""
+    g = p.g
+    real = g.request.get(f"http://127.0.0.1:{PORT}/api/panel").json()
+    now = dict(real)
+    g.route("**/api/panel", lambda r: r.fulfill(json=now))
+    g.route("**/api/panel/disk", lambda r: r.fulfill(status=502, json={"error": "disk_refused", "params": {"detail": "unknown filesystem"}}))
+
+    def show(heading, services="waiting", **disk):
+        """A tela com o disco em uma situação; sem nenhuma, ele está no lugar."""
+        media = [s | {"state": services} if s["name"] in ("deluge", "sonarr", "radarr", "jellyfin", "bazarr", "lidarr") else s for s in real["services"]]
+        away = {"use": "data", "path": "/mnt/filmes/data", "disk": "/mnt/filmes", "detail": None, "repair": None, **disk}
+        now.update(real | {"services": media, "missing": [away] if disk else [], "storage": None if disk else real["storage"]})
+        g.reload()
+        p.title("Seu media server")
+        g.get_by_text(heading).first.wait_for()
+    g.set_viewport_size({"width": 390, "height": 800})
+    show("Veja se o cabo", state="gone")
+    note = g.get_by_role("alert").filter(has_text="O disco das mídias não está disponível: /mnt/filmes.")
+    p.check("o painel diz que o disco sumiu e quem está parado", "ficam parados: Deluge," in note.inner_text(), note.inner_text())
+    p.check("e não diz que está tudo certo, nem que os serviços têm problema",
+            g.get_by_text("a mesma senha deste painel").count() + g.get_by_text("Com problema").count() == 0)
+    p.check("quem espera pelo disco não tem botão de reiniciar", g.get_by_role("button", name="Reiniciar").count() == len(
+        [s for s in now["services"] if s["state"] != "waiting"]))
+    p.check("sem disco, não há o que montar", g.get_by_role("button", name="Montar o disco").count() == 0)
+    p.fits("disco sumido no celular")
+    p.shot("29-disco-sumiu")
+    repair = "sudo ntfsfix -d /dev/disk/by-uuid/066FEEA3783593F2"
+    show("não abriu", state="refused", detail="wrong fs type, bad option, bad superblock on /dev/sda1", repair=repair)
+    p.check("mostra como reparar o disco", g.locator("pre.code").first.inner_text() == repair)
+    p.fits("disco com defeito no celular")
+    p.shot("30-disco-nao-abre")
+    p.click("Montar o disco")
+    g.get_by_text("unknown filesystem").wait_for()
+    p.check("se ainda não abrir, o botão continua ali", g.get_by_role("button", name="Montar o disco").is_enabled())
+    p.errors = [e for e in p.errors if "status of 502" not in e]  # a recusa inventada acima
+    g.set_viewport_size({"width": 1280, "height": 860})
+    show("conferindo", state="checking")
+    p.shot("31-conferindo-disco")
+    show("a mesma senha deste painel", services="returning")
+    p.check("de volta, os serviços aparecem ligando, e não com problema", (g.get_by_text("iniciando").count(), g.get_by_role("alert").count()) == (
+        len([s for s in now["services"] if s["state"] == "returning"]), 0), g.inner_text("main")[:400])
+    for route in ("**/api/panel", "**/api/panel/disk"):
+        g.unroute(route)
+    g.reload()
+    p.title("Seu media server")
 
 
 def unfinished(p):

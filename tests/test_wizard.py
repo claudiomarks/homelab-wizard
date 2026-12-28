@@ -20,13 +20,35 @@ from unittest import mock
 
 import yaml
 
-from homelab_wizard import __main__, alerts, backup, compose, installer, server, settings, state, system, vpn
+from homelab_wizard import __main__, alerts, backup, compose, guard, installer, server, settings, state, system, vpn
 from homelab_wizard.apps import arr, audio_rules, bazarr, deluge, jellyfin, seerr
 from homelab_wizard.apps.http import Client
 from homelab_wizard.auth import Auth, check_secret, hash_secret, new_setup_code, normalize_code
 from homelab_wizard.catalog import AUDIO, QUALITIES, SERVICES, WIREGUARD_NEEDS, libraries, profile_name
 from homelab_wizard.errors import WizardError
 from homelab_wizard.state import DEFAULT_CONFIG, Store, merge
+
+
+class Barrier(subprocess.Popen):
+    """Quem roda estes testes pode ter um media server ligado: só passa o comando que não muda nada no computador."""
+    HARMLESS = (["findmnt"], ["systemctl", "show"], ["tar"], [sys.executable])
+    refused = []
+
+    def __init__(self, cmd, *args, **kw):
+        if not any(cmd[:len(c)] == c for c in self.HARMLESS):
+            self.refused.append(cmd)
+            raise AssertionError(f"um teste tentou rodar {cmd}")
+        super().__init__(cmd, *args, **kw)
+
+
+# Nunca são desfeitos: uma thread pode durar mais do que o teste que a criou.
+subprocess.Popen = Barrier
+system.FSTAB = system.DOCKER_ORDER = "/dev/null/fora-dos-testes"
+
+
+def tearDownModule():
+    assert not Barrier.refused, Barrier.refused
+
 
 KEY = base64.b64encode(b"k" * 32).decode()
 CONF = f"""[Interface]
@@ -52,6 +74,14 @@ class Case(unittest.TestCase):
         with self.assertRaises(WizardError) as e:
             call(*args, **kw)
         self.assertEqual(e.exception.code, code)
+
+
+class BarrierTest(Case):
+    def test_no_command_changes_this_computer(self):
+        for cmd in (["docker", "info"], ["systemctl", "restart", "docker"], "docker info"):
+            with self.assertRaises(AssertionError):
+                system.run(cmd)
+            Barrier.refused.remove(cmd)
 
 
 class VpnTest(Case):
@@ -543,24 +573,21 @@ class MountTest(Case):
             self.assertEqual("umount" in self.calls, step == "findmnt")
 
     def test_docker_waits_for_the_disk(self):
-        order, where = self.tmp.name + "/docker.service.d/ordem.conf", {"/mnt/hd/data": "/mnt/hd", "/opt/appdata": "/"}
-
-        def run(cmd, **kw):
-            self.calls.append(cmd[0])
-            return types.SimpleNamespace(stdout=" ".join(m[1:].replace("/", "-") + ".mount" for m in cmd[3:]))
-        with mock.patch.object(system, "DOCKER_ORDER", order), mock.patch.object(system, "run", run), \
-                mock.patch.object(system, "location", lambda p: {"mountpoint": where[p]}), \
+        order, paths = self.tmp.name + "/docker.service.d/ordem.conf", ["/mnt/hd/data", "/opt/appdata"]
+        found = [{"unit": "mnt-hd.mount", "folder": "/mnt/hd", "device": "/dev/x", "mounted": True}]
+        with mock.patch.object(system, "DOCKER_ORDER", order), mock.patch.object(system, "run", self.runner()), \
+                mock.patch.object(system, "mounts", lambda p: found if p.startswith("/mnt/hd") else []), \
                 mock.patch.object(system.os, "geteuid", lambda: 0):
-            for _ in range(2):  # repetir não muda nada
-                system.docker_waits_for(where)
-            with open(order) as f:
-                text = f.read()
-            self.assertIn("[Unit]\nAfter=mnt-hd.mount\n", text)
-            self.assertEqual(self.calls.count("systemctl"), 1)
-            where["/mnt/hd/data"] = "/"  # o disco não apareceu desta vez: da próxima, ainda é preciso esperar
-            system.docker_waits_for(where)
-            with open(order) as f:
-                self.assertEqual(f.read(), text)
+            for mounted in (True, True, False):  # repetir não muda nada, e sem o disco ainda é preciso esperar por ele
+                found[0]["mounted"] = mounted
+                system.docker_waits_for(paths)
+                with open(order) as f:
+                    self.assertIn("[Unit]\nAfter=mnt-hd.mount\n", f.read())
+            self.assertEqual(self.calls, ["systemctl"])
+            for _ in range(2):  # as mídias foram para o disco do sistema
+                system.docker_waits_for(paths[1:])
+                self.assertFalse(os.path.exists(order))
+            self.assertEqual(self.calls, ["systemctl"] * 2)
 
     def test_refusals(self):
         self.fails("disk_unavailable", system.mount_disk, "raw", "x", 1, 1, self.runner())
@@ -606,6 +633,21 @@ class InstallerTest(Case):
             inst.log(f"erro segredo-da-ana segredo-antigo {KEY} {store.secret('api_keys')['sonarr']}")
             self.assertEqual(inst.snapshot()["log"][0][1], "erro ******** ******** ******** ********")
 
+    def test_every_mounted_folder_is_created(self):
+        """O Docker não cria nenhuma: com um disco fora do lugar, ela nasceria no do sistema."""
+        for vpn in (True, False):
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(system, "docker_waits_for"):
+                _, inst = self.make(d)
+                places = {"data": d + "/data", "appdata": d + "/appdata"}
+                c = config(paths=places, vpn={"enabled": vpn}, services={"sonarr_anime": True, "watchtower": True})
+                with mock.patch.object(system, "writable_by", return_value=True):
+                    inst.step_folders(c)
+                services = inst.build(c)[0]["services"]
+                folders = [v for s in services.values() for v in s.get("volumes", []) if "_DIR}" in str(v)]
+                self.assertEqual({v["bind"]["create_host_path"] for v in folders}, {False})
+                sources = {v["source"].replace("${DATA_DIR}", places["data"]).replace("${APPDATA_DIR}", places["appdata"]) for v in folders}
+                self.assertEqual((places["appdata"] + "/gluetun" in sources, [s for s in sources if not os.path.isdir(s)]), (vpn, []))
+
     def test_failure_is_reported_and_retry_starts_over(self):
         with tempfile.TemporaryDirectory() as d:
             store, inst = self.make(d)
@@ -634,9 +676,11 @@ class InstallerTest(Case):
     def test_update_failure_keeps_panel(self):
         with tempfile.TemporaryDirectory() as d:
             store, inst = self.make(d)
-            store.set_phase("done", applied=config())
-            with mock.patch.object(inst, "stream", side_effect=WizardError("command_failed", command="docker")):
-                inst.start_update(config())
+            c = config(paths={"data": d, "appdata": d})
+            store.set_phase("done", applied=c)
+            with mock.patch.object(inst, "stream", side_effect=WizardError("command_failed", command="docker")), \
+                    mock.patch.object(inst, "running_images", return_value={}), mock.patch.object(installer, "PULL_WAITS", ()):
+                inst.start_update(c)
                 inst.thread.join(5)
             self.assertEqual((store.phase, inst.error["error"]), ("done", "command_failed"))
 
@@ -734,11 +778,11 @@ class UpdateTest(Case):
         (appdata / "sonarr").mkdir(parents=True)
         (appdata / "sonarr/sonarr.db").write_text("antes")
         self.db = appdata / "sonarr/sonarr.db"
-        self.store.set_phase("done", applied=config(paths={"appdata": str(appdata)}))
+        self.store.set_phase("done", applied=config(paths={"data": tmp.name, "appdata": str(appdata)}))
         self.local = {"sonarr:latest": "velha"}
         self.running, self.commands = {"sonarr": "velha"}, []
         for p in (mock.patch.object(installer, "image_id", lambda ref: self.local.get(ref, ref if ref in ("velha", "nova") else None)),
-                  mock.patch.object(backup, "MARGIN", 0)):
+                  mock.patch.object(backup, "MARGIN", 0), mock.patch.object(system, "docker_waits_for")):
             p.start()
             self.addCleanup(p.stop)
 
@@ -837,6 +881,7 @@ class UpdateTest(Case):
             self.local["sonarr:latest"] = "nova"
             self.store.set_phase("done", job={"kind": "update", "saved": saved, "images": images})
             inst = self.make()
+            inst.guard.look()
             self.assertIsNone(self.wait(inst))
             self.assertEqual(self.running["sonarr"], expected)
             self.assertIsNone(self.store.get("job"))
@@ -851,6 +896,8 @@ class UpdateTest(Case):
         inst.start_restore(saved["id"])
         self.assertIsNone(self.wait(inst))
         self.assertNotIn("note", inst.steps[0])  # a senha não mudou: nada a dizer
+        # O Docker recusa uma pasta que não existe, e esta não vai no backup.
+        self.assertTrue(os.path.isdir(self.store.applied["paths"]["data"] + "/torrents"))
 
         # Trocada depois do backup; e a troca ainda parou no meio.
         self.store.set_secrets(password_hash="o de agora", app_password="agora", old_passwords=["antes"])
@@ -860,15 +907,27 @@ class UpdateTest(Case):
                           inst.steps[0]["note"]), ("o de antes", None, [], "old_password"))
 
     def test_registry_refusal_is_retried(self):
-        busy = WizardError("command_failed", 500, detail="error from registry: retry-after: 1ms")
-        inst = self.make()
-        with mock.patch.object(installer, "PULL_WAITS", (0, 0)):
-            with mock.patch.object(inst, "stream", side_effect=[busy, busy, None]) as stream:
-                inst.step_pull(self.store.applied)
-                self.assertEqual(stream.call_count, 3)
-            with mock.patch.object(inst, "stream", side_effect=busy) as stream:  # sem internet, por exemplo
-                self.fails("command_failed", inst.step_pull, self.store.applied)
-                self.assertEqual(stream.call_count, 3)
+        inst, asked, refuse = self.make(), [], []
+
+        def stream(cmd, **kw):
+            names = cmd[cmd.index("pull") + 1:]
+            asked.append(names)
+            if refuse and set(refuse[0]) & set(names):
+                refuse.pop(0)
+                raise WizardError("command_failed", 500, detail="error from registry: retry-after: 1ms")
+        inst.stream = stream
+        for step in (inst.step_pull, inst.step_update_pull):
+            asked.clear()
+            refuse[:] = [["radarr"]] * 3
+            with mock.patch.object(installer, "PULL_WAITS", (0, 0)):
+                step(self.store.applied)
+                everyone, *again = asked
+                self.assertGreater(len(everyone), 5)
+                self.assertEqual(sorted(again), sorted([[n] for n in everyone] + [["radarr"]] * 2))  # as outras, uma vez só
+                asked.clear()
+                refuse[:] = [everyone] * 9  # sem internet, por exemplo
+                self.fails("command_failed", step, self.store.applied)
+                self.assertEqual(asked, [everyone] + [everyone[:1]] * 3)
 
     def test_changing_an_option_does_not_update(self):
         inst = self.make()
@@ -949,6 +1008,314 @@ class FakeServices:
         return [c["fields"][1]["value"] for c in self.clients[app]]
 
 
+class MissingDiskTest(Case):
+    """O que systemd e Docker fariam: um disco do fstab que some e volta, com os serviços em volta dele."""
+
+    MEDIA = {"deluge", "sonarr", "radarr", "jellyfin", "lidarr", "bazarr"}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.hd, self.other = tmp.name + "/hd", tmp.name + "/outro"
+        os.makedirs(self.hd + "/data")  # sem o disco, a pasta continua lá, vazia
+        os.mkdir(self.other)
+        self.opt = types.SimpleNamespace(stack_dir=tmp.name + "/stack", project="p", port=7575)
+        self.store = Store(tmp.name + "/state")
+        self.config = config(paths={"data": self.hd + "/data", "appdata": self.other}, vpn={"enabled": True})
+        self.store.set_phase("done", applied=self.config, config=self.config)
+        self.plugged, self.mounted, self.opens, self.fstype = 1, True, True, "ext4"
+        self.done, self.stuck, self.in_use = [], set(), False
+        self.up = {n: "running" for n in ["gluetun", *installer.enabled_services(self.config)]}
+        for p in (mock.patch.object(system, "run", self.run_command), mock.patch.object(system, "mounts", self.mounts),
+                  mock.patch.object(installer, "wait_healthy", lambda container, seconds: self.done.append(f"espera {container()}")),
+                  mock.patch.object(system, "device_id", lambda device: self.plugged), mock.patch.object(system, "SYSTEM_DIRS", []),
+                  mock.patch.object(installer.Installer, "containers", lambda inst: [
+                      {"ID": n, "Service": n, "State": s, "Health": ""} for n, s in self.up.items()]),
+                  mock.patch.object(installer.Installer, "compose", self.compose)):
+            p.start()
+            self.addCleanup(p.stop)
+        launch = mock.patch.object(installer.Installer, "_launch")  # nenhuma operação começa de verdade
+        self.launch = launch.start()
+        self.addCleanup(launch.stop)
+        quiet = contextlib.redirect_stderr(io.StringIO())
+        quiet.__enter__()
+        self.addCleanup(quiet.__exit__, None, None, None)
+        self.turn_on()
+
+    def turn_on(self):
+        self.inst = installer.Installer(self.store, self.opt)
+        self.look = self.inst.guard.look
+
+    def mounts(self, path):
+        disk = {"unit": "hd.mount", "folder": self.hd, "device": "/dev/x", "fstype": self.fstype, "mounted": self.mounted, "stuck": self.in_use}
+        return [disk] if path.startswith(self.hd) else []
+
+    def run_command(self, cmd, **kw):
+        if cmd[0] == "systemctl":
+            self.done.append("mount")
+            self.mounted = self.opens
+            if not self.opens:
+                raise WizardError("command_failed", detail="Job failed. See journalctl -xe")
+        elif cmd[0] == "umount":
+            self.assertEqual(cmd, ["umount", "--lazy", self.hd])
+            self.done.append("umount")
+            self.in_use = False
+        elif cmd[:2] == ["docker", "start"]:
+            self.done.append(["start", *cmd[2:]])
+            self.up.update({n: "running" for n in cmd[2:] if n not in self.stuck})
+            if self.stuck & set(cmd[2:]):
+                raise WizardError("command_failed", detail="port is already allocated")
+        return types.SimpleNamespace(stdout="Mounting /mnt/hd...\nmount: /mnt/hd: wrong fs type.\nFailed.\n", returncode=0)
+
+    def compose(self, verb, *args, **kw):
+        names = [a for a in args if a in self.up]
+        self.done.append([verb, *names])
+        self.up.update({n: "exited" for n in names})
+
+    def after(self, looks=1, **changes):
+        """O que foi feito em tantas conferências depois que o servidor mudou assim."""
+        vars(self).update(changes)
+        self.done.clear()
+        for _ in range(looks):
+            self.look()
+        return [d if isinstance(d, str) else (d[0], set(d[1:])) for d in self.done]
+
+    def off(self):
+        return {n for n, s in self.up.items() if s != "running"}
+
+    def test_comes_and_goes(self):
+        self.assertEqual(self.after(3), [])
+        self.assertEqual(self.after(3, plugged=None, mounted=False), [("stop", self.MEDIA)])
+        self.assertFalse(self.inst.guard.wake.is_set())
+        self.assertEqual(self.after(plugged=2), ["mount"])
+        self.assertTrue(self.inst.guard.wake.is_set())  # religa sem esperar a próxima conferência
+        self.assertEqual(self.after(), [("start", self.MEDIA)])
+        self.assertEqual((self.off(), self.store.get("held")), (set(), None))
+        # Alguém monta antes de a ferramenta notar.
+        self.after(plugged=None, mounted=False)
+        self.assertEqual(self.after(2, plugged=3, mounted=True), [("start", self.MEDIA)])
+
+    def test_gone_for_an_instant(self):
+        self.after()
+        for mounted, expected in ((False, ["mount"]), (True, [])):  # quem estava ligado ainda vê o disco de antes
+            self.assertEqual(self.after(2, plugged=self.plugged + 1, mounted=mounted),
+                             [("stop", self.MEDIA), *expected, ("start", self.MEDIA)])
+
+    def test_gone_while_in_use(self):
+        """Alguém com a pasta aberta, como em um compartilhamento, não deixa o sistema desmontar o disco que saiu."""
+        self.after()
+        self.assertEqual(self.after(3, plugged=None, mounted=False, in_use=True), [("stop", self.MEDIA), "umount"])
+        self.assertEqual(self.states(), ["gone"])
+        self.assertEqual(self.after(2, plugged=2), ["mount", ("start", self.MEDIA)])
+
+    def test_unmounted_on_purpose(self):
+        self.after()
+        self.assertEqual(self.after(3, mounted=False), [("stop", self.MEDIA)])
+        self.assertEqual(self.states(), ["unmounted"])
+        self.inst.guard.retry(self.config)
+        self.assertTrue(self.mounted and self.inst.guard.wake.is_set())
+        self.assertEqual(self.after(2), [("start", self.MEDIA)])
+
+    def states(self):
+        return [m["state"] for m in self.inst.guard.describe(self.inst.guard.missing(self.config))]
+
+    def test_does_not_open(self):
+        self.assertEqual(self.after(3, mounted=False, opens=False), [("stop", self.MEDIA), "mount"])
+        for fstype, repair in (("ext4", "sudo fsck -y /dev/x"), ("ntfs3", "sudo ntfsfix -d /dev/x"), ("btrfs", None)):
+            self.fstype = fstype
+            found, = self.inst.guard.describe(self.inst.guard.missing(self.config))
+            self.assertEqual((found["state"], found["detail"], found["disk"], found["repair"]),
+                             ("refused", "/mnt/hd: wrong fs type.", self.hd, repair))
+        self.fails("disk_refused", self.inst.guard.retry, self.config)
+        self.after(plugged=None)
+        self.assertEqual(self.states(), ["gone"])
+        self.assertEqual(self.after(3, plugged=2, opens=True), ["mount", ("start", self.MEDIA)])
+
+    def test_late_disk(self):
+        """O sistema desistiu de esperar, os serviços ligaram sem o disco, e ele apareceu antes da ferramenta."""
+        self.assertEqual(self.after(2, mounted=False), [("stop", self.MEDIA), "mount", ("start", self.MEDIA)])
+
+    def test_folder_from_the_network(self):
+        """Ela não avisa quando volta: depois de uma queda de energia, o outro aparelho pode ligar por último."""
+        self.assertEqual(self.after(3, plugged=0, mounted=False, opens=False), [("stop", self.MEDIA), "mount"])
+        self.assertEqual(self.states(), ["remote"])
+        self.inst.guard.tried -= guard.REMOTE_EVERY
+        self.assertEqual(self.after(3), ["mount"])
+        self.inst.guard.tried -= guard.REMOTE_EVERY
+        self.assertEqual(self.after(3, opens=True), ["mount", ("start", self.MEDIA)])
+        self.inst.guard.tried -= guard.REMOTE_EVERY
+        self.assertEqual(self.after(3, mounted=False), [("stop", self.MEDIA)])  # agora foi a pessoa que a desmontou
+        self.assertEqual(self.states(), ["unmounted"])
+
+    def test_folder_removed(self):
+        self.after()
+        os.rename(self.hd, self.hd + "-antes")
+        self.mounts = lambda path: []
+        with mock.patch.object(system, "mounts", self.mounts):
+            self.assertEqual(self.after(2), [("stop", self.MEDIA)])
+            self.assertEqual(self.states(), ["folder"])
+            os.rename(self.hd + "-antes", self.hd)
+            self.assertEqual(self.after(2), [("start", self.MEDIA)])
+
+    def test_disk_of_the_settings(self):
+        self.config["paths"]["appdata"] = self.hd + "/appdata"
+        os.mkdir(self.hd + "/appdata")
+        self.store.set_phase("done", applied=self.config)
+        self.after()
+        self.after(mounted=False, plugged=None)
+        self.assertEqual(self.off(), set(self.up))
+        self.assertEqual(self.states(), ["gone"])  # é um disco só
+        # Os outros usam a rede do gluetun, e só ele a bloqueia enquanto a VPN não conecta.
+        self.assertEqual(self.after(2, plugged=2), ["mount", ("start", {"gluetun"}), "espera gluetun", ("start", set(self.up))])
+        self.assertEqual(self.off(), set())
+
+    def test_one_service_does_not_come_back(self):
+        self.after(mounted=False, plugged=None)
+        self.stuck = {"sonarr"}
+        self.assertRaises(WizardError, self.after, 2, plugged=2)
+        self.assertEqual(self.off(), {"sonarr"})
+        self.assertRaises(WizardError, self.after)
+        self.assertEqual(self.done, [["start", "sonarr"]])
+        self.assertEqual(self.after(2, stuck=set()), [("start", {"sonarr"})])
+
+    def test_server_restarts_while_waiting(self):
+        self.after(mounted=False, plugged=None)
+        self.turn_on()
+        self.up["radarr"] = "running"  # o Docker ou a pessoa o religou
+        self.assertEqual(self.after(2), [("stop", {"radarr"})])
+        self.turn_on()
+        self.assertEqual(self.after(2, mounted=True, plugged=2), [("start", self.MEDIA)])
+
+    def test_full_system_disk(self):
+        with mock.patch.object(state, "write_private", side_effect=OSError(28, "No space left on device")):
+            self.assertEqual(self.after(mounted=False, plugged=None), [("stop", self.MEDIA)])
+        self.assertEqual(self.after(2, plugged=2), ["mount", ("start", self.MEDIA)])
+
+    def test_nothing_else_can_start(self):
+        self.after(mounted=False, plugged=None)
+        saved = {"config": config(paths=self.config["paths"]), "id": "1"}
+        self.store.set_secret("old_passwords", ["x"])
+        with mock.patch.object(backup, "load", return_value=saved):
+            for call in (lambda: self.inst.start_update(self.config), lambda: self.inst.start_restore("1"), self.inst.finish_password,
+                         lambda: self.inst.start_password(self.config, "a", "b"),
+                         lambda: self.inst.step_check(self.config) if not self.store.set_config(self.config) else None):
+                with mock.patch.object(settings, "check_ports", return_value={}):
+                    self.fails("disk_missing", call)
+        self.launch.assert_not_called()
+
+    def test_going_back_keeps_the_new_media_folder(self):
+        """O disco da época do backup quebrou, e as mídias já estão em outro."""
+        old, new = self.hd + "/data", self.other + "/data"
+        os.mkdir(new)
+        self.store.set_phase("done", applied=config(paths={"data": new, "appdata": self.other}))
+        with mock.patch.object(backup, "load", return_value={"config": self.config, "id": "1"}):
+            for mounted, expected in ((False, new), (True, old)):
+                self.mounted = mounted
+                self.inst.start_restore("1")
+                self.assertEqual(self.launch.call_args.args[2]["paths"]["data"], expected)
+
+    def test_folders_changed_halfway(self):
+        """O disco quebrou, a pessoa escolheu outra pasta, e a mudança parou depois de ligar os serviços nela."""
+        self.after(mounted=False, plugged=None)
+        new = config(paths={"data": self.other + "/data", "appdata": self.other}, vpn={"enabled": True}, username="bia")
+        os.mkdir(new["paths"]["data"])
+        self.store.set_phase("failed", config=new)
+        self.assertEqual(self.after(2), [])  # os serviços ainda são os do disco que falta
+        with mock.patch.object(self.inst, "stream"):
+            self.inst.step_start(new)
+        self.assertEqual((self.store.applied["paths"], self.store.applied["username"]), (new["paths"], self.config["username"]))
+        self.assertEqual(self.after(2), [("start", self.MEDIA)])
+        self.assertIsNone(self.store.get("held"))
+
+    def test_what_was_left_halfway_cannot_go_on(self):
+        """Sem o backup, por exemplo, não dá para terminar de voltar a ele; o painel precisa abrir assim mesmo."""
+        self.store.set("job", {"kind": "restore", "id": "1"})
+        self.turn_on()
+        for _ in range(2):
+            self.fails("backup_unknown", self.look)
+
+    def test_busy(self):
+        self.inst.minding = True
+        self.assertEqual(self.after(mounted=False, plugged=None), [])
+        self.fails("install_running", self.inst.start)
+        self.inst.minding = False
+        during = []
+        with mock.patch.object(self.inst, "compose", lambda *a, **kw: (during.append(self.inst.busy), self.compose(*a))):
+            self.after()
+        self.assertEqual((during, self.inst.busy), ([True], False))
+
+    def test_what_was_left_halfway_waits_for_the_disk(self):
+        for job, launched in (({"kind": "update", "saved": True, "images": {}}, ["recover", "start", "update_check"]),
+                              (None, self.inst.with_password(self.config))):
+            self.store.set("job", job)
+            self.store.set_secret("old_passwords", None if job else ["x"])
+            self.up.update({n: "exited" for n in self.up})
+            self.mounted, self.plugged = False, None
+            self.launch.reset_mock()
+            self.turn_on()
+            self.after(2)
+            self.launch.assert_not_called()
+            self.after(3, mounted=True, plugged=2)
+            self.launch.assert_called_once_with(mock.ANY, launched, self.config)
+            # Uma atualização pela metade já termina ligando todos.
+            self.assertEqual([d[0] for d in self.done], [] if job else ["start"])
+
+
+class MountsTest(Case):
+    """Respostas reais do systemctl e do journalctl."""
+
+    def test_why_it_does_not_open(self):
+        for lines, reason in (
+                (("Mounting mnt-filmes.mount - /mnt/filmes...", "mount: /mnt/filmes: unknown filesystem type 'ntfs3'.",
+                  "       dmesg(1) may have more information after failed mount system call."), "/mnt/filmes: unknown filesystem type 'ntfs3'."),
+                (("filmes contains a file system with errors, check forced.", "filmes: UNEXPECTED INCONSISTENCY; RUN fsck MANUALLY.",
+                  "mnt-filmes.mount: Job mnt-filmes.mount/start failed with result 'dependency'."), "UNEXPECTED INCONSISTENCY; RUN fsck MANUALLY."),
+                (("mount.nfs: Connection refused", "mnt-nas.mount: Failed with result 'exit-code'."), "Connection refused"),
+                (("Mounting mnt-filmes.mount...", "Timed out waiting for device."), "Timed out waiting for device."), ((), "systemctl start")):
+            with mock.patch.object(system, "run", return_value=types.SimpleNamespace(stdout="\n".join(lines))):
+                self.assertEqual(guard.mount_error("/mnt/filmes", 0), reason)
+
+    def ask(self, answer, path="/mnt/filmes/data"):
+        with mock.patch.object(system, "run", return_value=types.SimpleNamespace(stdout=answer)) as run:
+            found = system.mounts(path)
+        self.assertEqual(run.call_args.args[0][4:], ["/mnt/filmes/data", "/mnt/filmes", "/mnt"])
+        return [(m["unit"], m["folder"], m["device"], m["mounted"], m["stuck"]) for m in found]
+
+    def test_states(self):
+        none = "Where=\nWhat=\nId=mnt.mount\nLoadState=not-found\nActiveState=inactive\n"
+        hd = "Where=/mnt/filmes\nWhat={}\nId=mnt-filmes.mount\nLoadState=loaded\nActiveState={}\nFragmentPath={}\n"
+        by_uuid, fstab = "/dev/disk/by-uuid/57bbfc7e", "/run/systemd/generator/mnt-filmes.mount"
+        ask = lambda *values: self.ask("\n".join([none, hd.format(*values), none]))  # noqa: E731
+        for device, state_now, mounted in (("/dev/null", "active", True), ("nas:/filmes", "active", True),
+                                           (by_uuid, "inactive", False), (by_uuid, "failed", False)):
+            self.assertEqual(ask(device, state_now, fstab), [("mnt-filmes.mount", "/mnt/filmes", device, mounted, False)])
+        # Em uso, um disco que saiu continua montado para o systemd. Se nunca esteve em /dev, é um container LXC.
+        for unit_file, stuck in ((fstab, True), ("", False)):  # montado à mão, o sistema não saberia montar de novo
+            with mock.patch.object(system, "_seen", set()):
+                for plugged, expected in ((None, (True, False)), (7, (True, False)), (None, (False, stuck))):
+                    with mock.patch.object(system, "device_id", return_value=plugged):
+                        self.assertEqual(ask("/dev/sda1", "active", unit_file)[0][3:], expected)
+        self.assertEqual(self.ask(""), [])  # um container, sem systemd ligado
+        with mock.patch.object(system, "run", side_effect=WizardError("command_missing")):
+            self.assertEqual(system.mounts("/mnt/filmes/data"), [])
+
+    def test_a_folder_is_missing(self):
+        with tempfile.TemporaryDirectory() as d:
+            disk = {"folder": "/a", "device": "/dev/x", "fstype": "ntfs3", "stuck": False}
+            for found, path, expected in (([], d, None), ([], d + "/x", {"path": d + "/x", **dict.fromkeys(disk), "stuck": False}),
+                                          ([{**disk, "mounted": True}], d, None), ([{**disk, "mounted": False}], d, {"path": d, **disk})):
+                with mock.patch.object(system, "mounts", return_value=found):
+                    self.assertEqual(system.missing(path), expected)
+            with mock.patch.object(system, "mounts", return_value=[{"mounted": False}]), \
+                    mock.patch.object(system, "SYSTEM_DIRS", []):  # uma pasta nova não nasce no disco errado
+                self.fails("disk_missing", system.check_storage, d + "/data", d + "/appdata")
+
+    def test_number_of_a_disk(self):
+        self.assertEqual(system.device_id("/dev/null"), os.stat("/dev/null").st_ino)
+        self.assertIsNone(system.device_id("/dev/disk/by-uuid/não-existe"))
+        self.assertEqual(system.device_id("nas:/filmes"), 0)
+
+
 class PasswordTest(Case):
     OLD, NEW = "senha de antes", "senha 'nova' $ç"
 
@@ -957,7 +1324,7 @@ class PasswordTest(Case):
         self.addCleanup(tmp.cleanup)
         self.opt = types.SimpleNamespace(stack_dir=tmp.name + "/stack", project="p", port=7575)
         self.store = Store(tmp.name + "/state")
-        self.config = config(paths={"appdata": tmp.name})
+        self.config = config(paths={"data": tmp.name, "appdata": tmp.name})
         self.store.set_phase("done", applied=self.config, config=self.config)
         self.store.set_secret("password_hash", hash_secret(self.OLD))
         self.silent, self.world = set(), FakeServices(self.OLD)
@@ -966,6 +1333,7 @@ class PasswordTest(Case):
         for p in (mock.patch.object(Client, "request", lambda *a, **kw: self.world.request(*a, **kw)),
                   mock.patch.object(bazarr, "read_key", return_value="k"),
                   mock.patch.object(deluge.time, "sleep", self.sleep), mock.patch.object(system, "run", self.sync),
+                  mock.patch.object(system, "mounts", lambda path: []),
                   mock.patch.object(installer, "answers", lambda port: ports[port] not in self.silent)):
             p.start()
             self.addCleanup(p.stop)
@@ -1060,6 +1428,7 @@ class PasswordTest(Case):
                     self.inst.finish_password()
                 elif finish == "reinício":
                     self.inst = installer.Installer(self.store, self.opt)
+                    self.inst.guard.look()
                 elif finish == "outra senha":
                     self.assertIsNone(self.change(self.NEW, "uma terceira"))
                     self.everywhere("uma terceira")
@@ -1106,10 +1475,10 @@ class AlertsTest(Case):
         self.store.set_phase("done", applied=config(vpn={"enabled": True}))
         alerts.turn_on(self.store)
         self.gluetun = [{"Service": "gluetun", "State": "running", "Health": "healthy"}]
-        self.inst = types.SimpleNamespace(running=False, containers=lambda: self.gluetun)
-        self.disk = {}
+        self.inst = types.SimpleNamespace(running=False, containers=lambda: self.gluetun, guard=guard.Guard(self.store, None))
+        self.disk, self.missing = {}, {}
         self.sent, self.online = [], True
-        for p in (mock.patch.object(alerts, "disks", lambda c: self.disk), mock.patch.object(alerts, "send", self.send),
+        for p in (mock.patch.object(alerts, "disks", lambda *a: self.disk), mock.patch.object(self.inst.guard, "missing", lambda c: self.missing), mock.patch.object(alerts, "send", self.send),
                   mock.patch.object(alerts, "online", lambda: self.online)):
             p.start()
             self.addCleanup(p.stop)
@@ -1209,6 +1578,23 @@ class AlertsTest(Case):
         self.assertEqual([free(gb, 2000) for gb in (55, 49, 61, 49)], [[], [], [], ["disk_data 49 GB"]])
         self.assertEqual([free(gb, 100) for gb in (45, 13, 9)], [[], [], ["disk_data 9 GB"]])
 
+    def test_disk_disappears(self):
+        gone = {"path": "/mnt/hd/data", "folder": "/mnt/hd", "device": "/dev/x"}
+        self.missing = {"data": gone}
+        self.assertEqual(self.after(1), [])
+        self.missing = {}
+        self.assertEqual(self.after(1), [])  # voltou logo: ninguém precisa saber
+        self.missing = {"data": gone}
+        self.assertEqual(self.after(9), ["disk_gone"])
+        self.store.set("held", ["deluge"])
+        self.missing = {}
+        self.assertEqual(self.after(2), [])  # os serviços ainda estão ligando
+        self.store.set("held", None)
+        self.assertEqual(self.after(2), ["disk_back"])
+        self.missing = {"appdata": gone}
+        self.gluetun[0]["State"] = "exited"
+        self.assertEqual(self.after(9), ["disk_gone"])  # a VPN foi parada de propósito, e não caiu
+
     def test_turned_on_with_the_disk_already_full(self):
         self.disk = {"disk_both": types.SimpleNamespace(free=10**9, total=10**12)}
         self.assertEqual(self.after(2), ["disk_both 1 GB"])
@@ -1218,25 +1604,30 @@ class FullDiskTest(Case):
     def test_panel_still_starts(self):
         """O disco cheio impede gravar, e é aí que a pessoa vai olhar o painel."""
         with tempfile.TemporaryDirectory() as d:
-            Store(d).set_phase("done", applied=config(), config=config(puid=1000, pgid=1000, timezone="America/Sao_Paulo"))
-            argv = ["homelab_wizard", "serve", "--state-dir", d, "--uid", "1000", "--gid", "1000"]
+            Store(d).set_phase("done", applied=config(paths={"data": d, "appdata": d}),
+                               config=config(puid=1000, pgid=1000, timezone="America/Sao_Paulo"))
+            argv = ["homelab_wizard", "serve", "--state-dir", d, "--stack-dir", d + "/stack", "--project", "p",
+                    "--uid", "1000", "--gid", "1000"]
             with mock.patch.object(state, "write_private", side_effect=OSError(28, "No space left on device")), \
                     mock.patch.object(sys, "argv", argv), mock.patch.object(__main__, "serve") as serve, \
                     mock.patch.object(system, "docker_waits_for", side_effect=OSError(28, "No space left on device")) as order, \
-                    mock.patch.object(__main__, "Watcher"), contextlib.redirect_stderr(io.StringIO()):
+                    mock.patch.object(__main__, "Watcher"), mock.patch.object(guard.Guard, "start") as watch, \
+                    contextlib.redirect_stderr(io.StringIO()):
                 __main__.main()
+                serve.call_args.args[0].inst.guard.look()  # com os discos no lugar, também não grava nada
             order.assert_called_once()
+            watch.assert_called_once()
             serve.return_value.serve_forever.assert_called_once()
 
 
 class AlertsDiskTest(Case):
-    def find(self, devices, free):
+    def find(self, devices, free, missing=()):
         """`devices`: {pasta: disco}; `free`: {disco: GB livres, de 1000}."""
         stat = lambda path: types.SimpleNamespace(st_dev=devices[path]) if path in devices else os.stat("/não/existe")  # noqa: E731
         usage = lambda path: types.SimpleNamespace(total=10**12, free=free[devices[path]] * 10**9)  # noqa: E731
         with mock.patch.object(alerts, "os", types.SimpleNamespace(stat=stat)), \
                 mock.patch.object(alerts, "shutil", types.SimpleNamespace(disk_usage=usage)):
-            return {d["name"]: d["free"] // 10**9 for d in alerts.low_disks(config())}
+            return {d["name"]: d["free"] // 10**9 for d in alerts.low_disks(config(), missing)}
 
     def test_which_disk(self):
         data, appdata = "/mnt/d/data", "/opt/appdata"
@@ -1244,7 +1635,9 @@ class AlertsDiskTest(Case):
         self.assertEqual(self.find({"/": 1, appdata: 1, data: 2}, {1: 40, 2: 30}), {"disk_system": 40, "disk_data": 30})
         self.assertEqual(self.find({"/": 1, appdata: 1, data: 2}, {1: 400, 2: 30}), {"disk_data": 30})
         self.assertEqual(self.find({"/": 1, appdata: 3, data: 2}, {1: 400, 2: 300, 3: 20}), {"disk_system": 20})
-        self.assertEqual(self.find({"/": 1, appdata: 1}, {1: 400}), {})  # disco das mídias desmontado
+        self.assertEqual(self.find({"/": 1, appdata: 1}, {1: 400}), {})
+        # Sem o disco das mídias, a pasta dele fica no do sistema.
+        self.assertEqual(self.find({"/": 1, appdata: 1, data: 1}, {1: 40}, missing={"data"}), {"disk_system": 40})
 
 
 class AlertsMessageTest(Case):
@@ -1288,7 +1681,7 @@ class AlertsMessageTest(Case):
             self.assertFalse(alerts.online())
 
     def test_texts(self):
-        names = [f"disk_{x}" for x in ("data", "system", "both")] + ["vpn_down", "vpn_back", "test"]
+        names = [f"disk_{x}" for x in ("data", "system", "both", "gone", "back")] + ["vpn_down", "vpn_back", "test"]
         for name in names:
             alerts.send("homelab-x", name, size="999 MB")
         for name, body in zip(names, self.got):
@@ -1352,6 +1745,38 @@ class HttpTest(Case):
             self.assertEqual(call("/api/panel/alerts/test", {}), {"ok": True})
         send.assert_called_once_with(topics[3], "test")
 
+    def test_missing_disk_on_the_panel(self):
+        cookie = self.call("POST", "/api/login", {"code": self.code})[0].getheader("Set-Cookie").split(";")[0]
+        call = lambda path, **body: self.call("POST" if body else "GET", path, body or None, Cookie=cookie)[1]  # noqa: E731
+        self.assertEqual(call("/api/panel/disk", x=1)["error"], "not_installed")
+        data = self.tmp.name + "/hd/data"
+        self.store.set_phase("done", applied=config(paths={"data": data, "appdata": self.tmp.name}))
+        disk = {"unit": "hd.mount", "folder": self.tmp.name + "/hd", "device": "/não/existe", "fstype": "ntfs3", "mounted": False, "stuck": False}
+        ps = [{"Service": n, "State": s} for n, s in (("deluge", "exited"), ("sonarr", "running"), ("prowlarr", "exited"), ("seerr", "running"))]
+        inst, look = self.app.inst, lambda: {x["name"]: x["state"] for x in call("/api/panel")["services"]}
+        with mock.patch.object(system, "mounts", lambda path: [disk] if path == data else []), \
+                mock.patch.object(inst, "containers", return_value=ps), mock.patch.object(inst, "compose") as compose:
+            panel = call("/api/panel")
+            self.assertEqual((panel["storage"], [m["path"] for m in panel["missing"]]), (None, [data]))
+            states = look()
+            self.assertEqual([states[n] for n in ("deluge", "sonarr", "prowlarr", "seerr", "radarr")],
+                             ["waiting", "waiting", "exited", "running", "waiting"])
+            self.assertEqual(call("/api/panel/restart", service="sonarr")["error"], "disk_missing")
+            self.assertEqual(call("/api/panel/update", x=1)["error"], "disk_missing")
+            compose.assert_not_called()
+            self.assertEqual(call("/api/panel/restart", service="prowlarr"), {"ok": True})
+            os.makedirs(data)
+            disk["mounted"] = True
+            self.assertEqual(look()["deluge"], "exited")
+            self.store.set("held", ["deluge", "sonarr"])
+            self.assertEqual((look()["deluge"], look()["sonarr"]), ("returning", "running"))
+            inst.guard.trouble = "não ligou"
+            self.assertEqual(look()["deluge"], "exited")
+            inst.minding = True  # parando ou religando serviços: nada pode começar no meio
+            self.assertEqual([self.call("PUT", "/api/config", {}, Cookie=cookie)[1]["error"],
+                              call("/api/panel/restart", service="seerr")["error"]], ["install_running"] * 2)
+            self.assertEqual(call("/api/panel")["missing"], [])
+
     def test_password_change(self):
         self.store.set_phase("done", applied=config(), config=config())
         self.store.set_secret("password_hash", hash_secret("senha de agora"))
@@ -1409,7 +1834,7 @@ class HttpTest(Case):
             self.assertEqual(server.local_client(ip), ok, ip)
 
     def test_new_code_works_without_restart(self):
-        code = subprocess.run(["python3", "-m", "homelab_wizard", "code", "--state-dir", self.store.dir],
+        code = subprocess.run([sys.executable, "-m", "homelab_wizard", "code", "--state-dir", self.store.dir],
                               capture_output=True, text=True, check=True).stdout.strip()
         self.assertEqual(self.call("POST", "/api/login", {"code": code})[0].status, 200)
 
@@ -1428,6 +1853,8 @@ class TextsTest(Case):
             f"audio.{a}{s}" for a in AUDIO for s in ("", "_hint")} | {
             f"anime.{m}{s}" for m in ("shows", "folder", "server") for s in ("", "_hint")} | {
             f"alert.disk_{disk}" for disk in ("data", "system", "both")} | {
+            f"missing.{m}" for m in ("data", "appdata", "folder", "gone", "checking", "refused", "remote", "unmounted")} | {
+            f"state.{led}" for led in ("on", "busy", "fail", "waiting")} | {
             f"alerts.{state}{vpn}" for state in ("on", "off") for vpn in ("", "_vpn")} | {
             f"{kind}.{k}" for kind in ("update", "restore", "password") for k in ("title", "intro", "done", "failed")} if k not in texts], [])
 

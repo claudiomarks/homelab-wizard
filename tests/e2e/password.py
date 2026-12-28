@@ -120,9 +120,12 @@ class Stack:
         return self.finish() if r.get("ok") else (r["error"], r["params"])
 
     def finish(self):
-        while (s := self.api("GET", "/api/install"))["running"]:
+        for _ in range(1500):
+            s = self.api("GET", "/api/install")
+            if s["steps"] and not s["running"]:  # sem etapas, o que ficou pela metade ainda vai continuar
+                return s["error"] and (s["error"]["error"], s["error"]["params"])
             time.sleep(0.2)
-        return s["error"] and (s["error"]["error"], s["error"]["params"])
+        raise SystemExit("FALHOU: não terminou")
 
     def pending(self):
         return self.api("GET", "/api/panel")["password_pending"]

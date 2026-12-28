@@ -159,6 +159,56 @@ def location(path):
             "hardlinks": fs["fstype"] not in NO_HARDLINK}
 
 
+_seen = set()  # os dispositivos que já estiveram em /dev
+
+
+def mounts(path):
+    """Os discos de que `path` depende, do mais próximo ao mais distante: os do fstab, montados ou não, e os montados à mão."""
+    folders = [os.path.realpath(path)]
+    while folders[-1] != "/":
+        folders.append(os.path.dirname(folders[-1]))
+    try:
+        out = run(["systemctl", "show", "-p", "Id,Where,What,Type,LoadState,ActiveState,FragmentPath", *folders[:-1]], check=False).stdout
+    except WizardError:  # em um container, por exemplo, não há systemd
+        return []
+    found = []
+    for block in out.split("\n\n"):
+        u = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        if u.get("LoadState") == "loaded" and "Where" in u:
+            device, active = u["What"], u["ActiveState"] in ("active", "reloading", "refreshing")
+            here = device_id(device) is not None
+            if here:
+                _seen.add(device)
+            # Se um programa estiver com a pasta aberta, o sistema não consegue desmontar o disco que saiu. Só vale para
+            # quem já esteve em /dev: dentro de um container LXC, os discos do servidor nunca aparecem lá.
+            left = active and not here and device in _seen
+            found.append({"unit": u["Id"], "folder": u["Where"], "device": device, "fstype": u.get("Type"), "mounted": active and not left,
+                          "stuck": left and bool(u.get("FragmentPath"))})  # sem ele, foi montado à mão, e o sistema não saberia repetir
+    return found
+
+
+def missing(path):
+    """O que falta quando a pasta sumiu junto com o disco dela; None se ela está no lugar.
+
+    Sem o disco, a pasta onde ele é montado continua lá, vazia, no disco do sistema. Por isso não basta ela existir.
+    """
+    exists = os.path.isdir(path)  # antes de tudo: acorda um disco que só monta quando alguém o usa
+    gone = next((m for m in mounts(path) if not m["mounted"]), None)
+    if gone:
+        return {"path": path, **{k: gone[k] for k in ("folder", "device", "fstype", "stuck")}}
+    return None if exists else {"path": path, "folder": None, "device": None, "fstype": None, "stuck": False}
+
+
+def device_id(device):
+    """Um número que muda cada vez que o disco é conectado; None se ele não está conectado."""
+    if not device.startswith("/dev/"):
+        return 0  # uma pasta da rede, por exemplo: não há como saber daqui
+    try:
+        return os.stat(device).st_ino
+    except OSError:
+        return None
+
+
 def docker_waits_for(paths):
     """Ao ligar o servidor, o Docker passa a esperar pelos discos onde ficam estas pastas.
 
@@ -167,18 +217,20 @@ def docker_waits_for(paths):
     """
     if os.geteuid() != 0:
         return
-    mounts = sorted({location(p)["mountpoint"] for p in paths} - {"/"})
-    if not mounts:
-        return
-    units = run(["systemd-escape", "-p", "--suffix=mount", *mounts]).stdout.strip()
-    text = f"# Gerado pelo homelab-wizard: o Docker espera o disco das mídias.\n[Unit]\nAfter={units}\n"
+    units = sorted({m["unit"] for p in paths for m in mounts(p)})
+    text = f"# Gerado pelo homelab-wizard: o Docker espera o disco das mídias.\n[Unit]\nAfter={' '.join(units)}\n" if units else ""
+    before = ""
     if os.path.exists(DOCKER_ORDER):
         with open(DOCKER_ORDER) as f:
-            if f.read() == text:
-                return
-    os.makedirs(os.path.dirname(DOCKER_ORDER), exist_ok=True)
-    with open(DOCKER_ORDER, "w") as f:
-        f.write(text)
+            before = f.read()
+    if text == before:
+        return
+    if text:
+        os.makedirs(os.path.dirname(DOCKER_ORDER), exist_ok=True)
+        with open(DOCKER_ORDER, "w") as f:
+            f.write(text)
+    else:  # as pastas foram para o disco do sistema: esperar por outro só atrasaria o servidor
+        os.unlink(DOCKER_ORDER)
     run(["systemctl", "daemon-reload"], check=False)
 
 
@@ -189,6 +241,8 @@ def check_storage(data, appdata):
     for p in (data, appdata):
         if os.path.exists(p) and not os.path.isdir(p):
             raise WizardError("path_not_dir", path=p)
+        if any(not m["mounted"] for m in mounts(p)):  # as pastas novas iriam parar no disco do sistema
+            raise WizardError("disk_missing", 409, path=p)
     return {"data": location(data), "appdata": location(appdata)}
 
 

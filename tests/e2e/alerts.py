@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Os avisos no celular, recebidos por um servidor ntfy local: a VPN cai e volta, e um disco enche.
+"""Os avisos no celular, recebidos por um servidor ntfy local: a VPN cai e volta, um disco enche e as pastas somem.
 
-Uso: alerts.py [--vpn arquivo.conf de fake-vpn.sh]; sem a VPN, só a parte do disco.
-O disco é de verdade, mas pequeno e em memória, dentro de um container.
+Uso: alerts.py [--vpn arquivo.conf de fake-vpn.sh]; sem a VPN, só a parte do disco cheio.
+O disco que enche é de verdade, mas pequeno e em memória, dentro de um container.
+As pastas somem porque mudam de nome; vm.py arranca um disco de verdade.
 
 Não rode junto com browser.py: os dois usam o mesmo servidor ntfy de teste.
 """
@@ -32,6 +33,45 @@ def until(call, ready, seconds):
     return value
 
 
+def folders(box, api, got):
+    """As pastas das mídias e dos ajustes somem e voltam, com os serviços ligados."""
+    def docker():
+        out = subprocess.run(["docker", "compose", "-p", box.project, "ps", "-a", "--format", "{{.Service}} {{.State}}"],
+                             capture_output=True, text=True, check=True).stdout
+        return dict(line.split() for line in out.splitlines())
+    everyone = set(docker())
+    media = everyone & {"deluge", "sonarr", "radarr", "jellyfin", "bazarr", "lidarr", "sonarr_anime"}
+    off = lambda: {name for name, state in docker().items() if state != "running"}  # noqa: E731
+    for use, stopped, restart in (("data", media, False), ("appdata", everyone, True)):
+        before, started = len(got()), time.monotonic()
+        os.rename(f"{box.work}/{use}", f"{box.work}/{use}-antes")
+        try:
+            until(off, stopped.__eq__, 150)
+            check(f"{use} sumiu: param os serviços que precisam dela, e só eles ({time.monotonic() - started:.0f}s)", off() == stopped, docker())
+            until(got, lambda titles: len(titles) > before, 30)
+            check("e o celular recebe um aviso só", got()[before:] == ["Um disco do servidor sumiu"], got())
+            panel = api("GET", "/api/panel")
+            check("o painel diz qual pasta falta e quem espera por ela", [(m["use"], m["state"]) for m in panel["missing"]] == [(use, "folder")]
+                  and {s["name"] for s in panel["services"] if s["state"] == "waiting"} == stopped, panel)
+            refused = [api("POST", f"/api/panel/{path}", body).get("error") for path, body in (("restart", {"service": "sonarr"}), ("update", {}))]
+            check("reiniciar e atualizar são recusados", refused == ["disk_missing"] * 2, refused)
+            code = subprocess.run(["docker", "start", f"{box.project}-sonarr-1"], capture_output=True).returncode
+            check("nem o Docker liga um serviço na pasta errada", code and not os.path.exists(f"{box.work}/{use}"), code)
+            if restart:
+                box.stop()
+        finally:
+            os.rename(f"{box.work}/{use}-antes", f"{box.work}/{use}")
+        if restart:
+            box.serve()
+        started = time.monotonic()
+        until(off, lambda names: not names, 90)
+        check(f"{use} voltou: todos ligam sozinhos ({time.monotonic() - started:.0f}s)", not off(), docker())
+        seen = [subprocess.run(["docker", "exec", f"{box.project}-{n}-1", "ls", "-d", "/data/torrents"], capture_output=True).returncode for n in sorted(media)]
+        check("e enxergam as mídias", not any(seen), seen)
+        until(got, lambda titles: len(titles) > before + 1, 30)
+        check("o celular fica sabendo que voltou", got()[before:] == ["Um disco do servidor sumiu", "O disco voltou"], got())
+
+
 def vpn(conf):
     from run import PASSWORD, USER, Api, Ntfy, Sandbox
     box = Sandbox("hwalert", PORT)
@@ -40,14 +80,19 @@ def vpn(conf):
             subprocess.run([sys.executable, f"{HERE}/run.py", "--minimal", "--keep", "--vpn", conf, "--project", box.project,
                             "--base-port", str(PORT)], check=True, stdout=subprocess.DEVNULL)
             box.stop_kept()
-            box.setup = f"{Ntfy.SETUP}; alerts.EVERY = {SECONDS}"
-            box.serve()
+            box.setup = f"from homelab_wizard import guard; guard.EVERY = 1; {Ntfy.SETUP}; alerts.EVERY = {SECONDS}"
             api = Api(PORT)
-            assert api("POST", "/api/login", {"username": USER, "password": PASSWORD})["ok"]
+
+            def serve():
+                box.serve()
+                assert api("POST", "/api/login", {"username": USER, "password": PASSWORD})["ok"]
+            serve()
             check("desligados até a pessoa ativar", api("GET", "/api/panel")["alerts"] is None)
             assert api("POST", "/api/panel/alerts", {"on": True})["ok"]
             topic = api("GET", "/api/panel")["alerts"]
-            got = lambda: [m["title"] for m in phone.received(topic)]  # noqa: E731
+            # O disco de quem roda o teste pode estar mesmo quase cheio.
+            received = lambda: [m for m in phone.received(topic) if "quase cheio" not in m["title"]]  # noqa: E731
+            got = lambda: [m["title"] for m in received()]  # noqa: E731
             assert api("POST", "/api/panel/alerts/test")["ok"]
             check("o aviso de teste chega", got() == ["Aviso de teste"], got())
             health = lambda: next(s["health"] for s in api("GET", "/api/panel")["services"] if s["name"] == "gluetun")  # noqa: E731
@@ -65,7 +110,7 @@ def vpn(conf):
                 until(got, lambda titles: len(titles) > 1, 30)
                 check("a VPN caiu", got() == ["Aviso de teste", "A VPN caiu"], got())
                 box.stop()
-                box.serve()
+                serve()
                 time.sleep(SECONDS * 8)
                 check("o mesmo problema não avisa de novo, nem ao reiniciar", len(got()) == 2, got())
             finally:
@@ -73,9 +118,10 @@ def vpn(conf):
             started = time.monotonic()
             until(got, lambda titles: len(titles) > 2, 150)
             check(f"a VPN voltou ({time.monotonic() - started:.0f}s)", got()[2:] == ["A VPN voltou"], got())
-            sent = phone.received(topic)
+            sent = received()
             check("a queda toca na hora; a volta, sem pressa", [m.get("priority") for m in sent[1:]] == [4, 3], sent)
             print("       " + sent[1]["message"])
+            folders(box, api, got)
         finally:
             box.clean()
 
@@ -95,6 +141,7 @@ def inside():
     from run import Ntfy
 
     from homelab_wizard import alerts
+    from homelab_wizard.guard import Guard
     from homelab_wizard.state import DEFAULT_CONFIG, Store, merge
     phone = Ntfy()
     phone.URL = alerts.SERVER = "http://127.0.0.1"
@@ -103,7 +150,7 @@ def inside():
     store.set_phase("done", applied=merge(DEFAULT_CONFIG, {"paths": {"data": "/midias/data", "appdata": "/opt"}}))
     os.mkdir("/midias/data")
     alerts.turn_on(store)
-    alerts.Watcher(store, types.SimpleNamespace(running=False)).start()
+    alerts.Watcher(store, types.SimpleNamespace(running=False, guard=Guard(store, None))).start()
     topic = store.get("alerts")["topic"]
 
     def fill(mb):

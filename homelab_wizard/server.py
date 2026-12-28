@@ -101,8 +101,7 @@ class App:
         return installer.test_vpn(env, self.opt.project)
 
     def save(self, req):
-        if self.inst.running:
-            raise WizardError("install_running", 409)
+        self.inst.refuse_if_busy()
         if self.store.applied:
             # Os apps já têm uma senha: só quem a conhece reaplica a configuração.
             current = self._current_password(req)
@@ -149,17 +148,25 @@ class App:
     def panel(self, req):
         c = self._applied()
         password = self.store.secret("password_hash")
+        missing = self.inst.guard.missing(c)
+        waiting, held = self.inst.guard.waiting(c, missing), self.store.get("held") or []
         by_name = {x["Service"]: x for x in self.inst.containers()}
         names = (["gluetun"] if c["vpn"]["enabled"] else []) + enabled_services(c)
         services = []
         for n in names:
             x = by_name.get(n, {})
-            services.append({"name": n, "state": x.get("State", "missing"), "health": x.get("Health", ""),
+            state = x.get("State", "missing")
+            if n in waiting:
+                state = "waiting"
+            elif n in held and state != "running" and not self.inst.guard.trouble:
+                state = "returning"  # o disco voltou, e ele já vai ligar
+            services.append({"name": n, "state": state, "health": x.get("Health", ""),
                              "status": x.get("Status", ""), "port": c["ports"].get(n)})
         return {"services": services, "vpn": {"enabled": c["vpn"]["enabled"],
                                               "ip": self.inst.vpn_ip() if c["vpn"]["enabled"] else None},
-                "storage": system.location(c["paths"]["data"]), "stack_dir": self.opt.stack_dir,
-                "low_disks": alerts.low_disks(c), "alerts": (self.store.get("alerts") or {}).get("topic"),
+                "missing": self.inst.guard.describe(missing),
+                "storage": None if "data" in missing else system.location(c["paths"]["data"]), "stack_dir": self.opt.stack_dir,
+                "low_disks": alerts.low_disks(c, missing), "alerts": (self.store.get("alerts") or {}).get("topic"),
                 "username": c["username"], "running": self.inst.running, "password_pending": bool(self.inst.old_passwords),
                 "backups": [{**{k: b[k] for k in ("id", "created", "size", "changed")},
                              "other_password": b.get("password_hash", password) != password}
@@ -173,9 +180,15 @@ class App:
         return name
 
     def restart(self, req):
-        if self.inst.running:
-            raise WizardError("install_running", 409)
-        self.inst.compose("restart", self._service(req), timeout=120)
+        self.inst.refuse_if_busy()
+        name, config, guard = self._service(req), self._applied(), self.inst.guard
+        if name in guard.waiting(config, guard.missing(config)):
+            guard.require(config)
+        self.inst.compose("restart", name, timeout=120)
+        return {"ok": True}
+
+    def retry_disk(self, req):
+        self.inst.guard.retry(self._applied())
         return {"ok": True}
 
     def logs(self, req):
@@ -229,6 +242,7 @@ class App:
         ("GET", "/api/install"): (progress, True), ("POST", "/api/reboot"): (reboot, True),
         ("GET", "/api/indexers"): (indexers, True), ("POST", "/api/indexers"): (add_indexers, True),
         ("GET", "/api/panel"): (panel, True), ("POST", "/api/panel/restart"): (restart, True),
+        ("POST", "/api/panel/disk"): (retry_disk, True),
         ("GET", "/api/panel/logs"): (logs, True), ("POST", "/api/panel/update"): (update, True),
         ("POST", "/api/panel/restore"): (restore, True), ("POST", "/api/panel/alerts"): (set_alerts, True),
         ("POST", "/api/panel/alerts/test"): (test_alert, True), ("POST", "/api/panel/password"): (password, True),

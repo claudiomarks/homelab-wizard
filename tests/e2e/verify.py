@@ -129,11 +129,14 @@ for title, app, id, tmdb, folder, kind in (("Frieren", sonarr, {"tvdbId": 424536
                                            ("Oppenheimer", radarr, {"tmdbId": 872585}, 872585, "/data/movies", None)):
     added = lambda: next((x for x in app.get("/movie" if app is radarr else "/series") if id.items() <= x.items()), None)  # noqa: E731
     if not (item := added()):
-        e.post("/request", {"mediaType": "movie", "mediaId": tmdb} if app is radarr else
-               {"mediaType": "tv", "mediaId": tmdb, "seasons": [1]})
+        asked = next((r for r in e.get("/request?take=50")["results"] if r["media"]["tmdbId"] == tmdb), None)  # de uma conferência anterior
+        asked = asked or e.post("/request", {"mediaType": "movie", "mediaId": tmdb} if app is radarr else
+                                {"mediaType": "tv", "mediaId": tmdb, "seasons": [1]})
         for _ in range(30):
             if item := added():
                 break
+            if e.get(f"/request/{asked['id']}")["status"] == 4:  # o Seerr só espera 10 segundos pelo outro; em uma máquina emulada, é pouco
+                e.post(f"/request/{asked['id']}/retry")
             time.sleep(1)
         profiles = {p["id"]: p["name"] for p in app.get("/qualityprofile")}
         check(f"pedido de {title} chega em {wanted[app.app]}", item and profiles[item["qualityProfileId"]] == wanted[app.app],

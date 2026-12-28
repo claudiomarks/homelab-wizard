@@ -236,6 +236,7 @@ export async function panel(root, system, { onChange, onIndexers, onLogout, onJo
   const password = el("section", { class: "stack" }, el("h2", {}, t("password.heading")), el("p", { class: "hint" }, t("password.about")),
     el("div", { class: "actions" }, button(t("password.change"), () => askPassword(system.config.username, onJob), "quiet small")));
   const unfinished = el("div");
+  const missing = el("div", { class: "stack" });
   const title = el("h1", { tabindex: "-1" }, t("panel.title"));
   const updating = button(t("panel.update"), () => confirm(t("update.ask"), [t("update.ask_text")], t("panel.update"), async () => {
     await api("POST", "/api/panel/update");
@@ -243,19 +244,22 @@ export async function panel(root, system, { onChange, onIndexers, onLogout, onJo
   }), "quiet small");
   root.replaceChildren(
     header(button(t("panel.indexers"), onIndexers, "quiet small"), button(t("panel.change"), onChange, "quiet small"), updating, button(t("panel.logout"), onLogout, "quiet small")),
-    el("div", { class: "layout" }, el("main", {}, el("div", { class: "intro" }, title, top), unfinished, message, apps, alerts, password, backups), aside));
+    el("div", { class: "layout" }, el("main", {}, el("div", { class: "intro" }, title, missing, top), unfinished, message, apps, alerts, password, backups), aside));
 
-  const led = (s) => (s.state !== "running" ? "fail" : s.health === "unhealthy" ? "fail" : s.health === "starting" ? "busy" : "on");
+  const led = (s) => ({ waiting: "waiting", returning: "busy" }[s.state]
+    || (s.state !== "running" || s.health === "unhealthy" ? "fail" : s.health === "starting" ? "busy" : "on"));
   const url = (port) => `http://${location.hostname}:${port}`;
 
   async function refresh() {
     const p = await api("GET", "/api/panel");
     const broken = p.services.filter((s) => led(s) === "fail");
+    const waiting = p.services.filter((s) => s.state === "waiting");
     const vpn = p.services.find((s) => s.name === "gluetun");
+    drawMissing(p.missing, waiting);
     top.replaceChildren(...[
       broken.length ? note("bad", t("panel.broken", { names: broken.map((s) => serviceName(s.name)).join(", ") }))
-        : !p.password_pending && el("p", {}, t("panel.all_good", { username: p.username })),
-      p.vpn.enabled && (led(vpn) === "on" ? note("good", t("panel.vpn_on", { ip: p.vpn.ip || "?" })) : note("bad", t("panel.vpn_off"))),
+        : !p.password_pending && !waiting.length && el("p", {}, t("panel.all_good", { username: p.username })),
+      p.vpn.enabled && !waiting.includes(vpn) && (led(vpn) === "on" ? note("good", t("panel.vpn_on", { ip: p.vpn.ip || "?" })) : note("bad", t("panel.vpn_off"))),
       !p.vpn.enabled && note("", t("panel.no_vpn")),
       ...p.low_disks.map((d) => note("", t(`alert.${d.name}`, { size: size(d.free) }))),
     ].filter(Boolean));
@@ -265,13 +269,31 @@ export async function panel(root, system, { onChange, onIndexers, onLogout, onJo
           el("span", { class: "hint" }, t(`about.${s.name}`))),
         el("span", { class: "state" }, el("span", { class: `led ${led(s)}` }), t(`state.${led(s)}`)),
         el("span", { class: "do" }, button(t("panel.logs"), () => logs(s.name), "quiet small"),
-          asyncButton(t("panel.restart"), t("panel.restarting"), async () => { await api("POST", "/api/panel/restart", { service: s.name }); document.activeElement?.blur(); await refresh(); }, say, "quiet small")))));
+          s.state !== "waiting" && asyncButton(t("panel.restart"), t("panel.restarting"), async () => { await api("POST", "/api/panel/restart", { service: s.name }); document.activeElement?.blur(); await refresh(); }, say, "quiet small")))));
     }
     aside.replaceChildren(rack({ services: system.services, config: system.config, disk: p.storage, states: Object.fromEntries(p.services.map((s) => [s.name, led(s)])) }),
       el("p", { class: "legend" }, t("panel.files", { path: p.stack_dir })));
     drawUnfinished(p.password_pending);
     drawAlerts(p.alerts, p.vpn.enabled);
     drawBackups(p.backups);
+  }
+
+  let absent = "[]";
+  function drawMissing(items, waiting) {
+    const now = JSON.stringify(items);
+    if (now === absent) return; // não troca o botão que a pessoa está usando
+    absent = now;
+    missing.replaceChildren(...items.map((m) => {
+      const about = m.state === "folder" ? "missing.folder_title" : `missing.${m.use}`;
+      const answer = el("div");
+      return note(m.state === "checking" ? "" : "bad", el("div", { class: "stack" },
+        el("p", {}, el("strong", {}, t(about, { place: m.disk || m.path })), " ", t(`missing.${m.state}`, { detail: m.detail || "" })),
+        m.repair && el("p", {}, t("missing.repair")), m.repair && el("pre", { class: "code" }, m.repair),
+        el("p", {}, t("missing.waiting", { names: waiting.map((s) => serviceName(s.name)).join(", ") }),
+          m.use === "data" && ["gone", "refused"].includes(m.state) && ` ${t("missing.replace")}`),
+        ["refused", "remote", "unmounted"].includes(m.state) && el("div", {}, asyncButton(t("missing.mount"), t("media.mounting"),
+          async () => { await api("POST", "/api/panel/disk"); await refresh(); }, (n) => answer.replaceChildren(n), "small")), answer));
+    }));
   }
 
   let pending = false;

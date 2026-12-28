@@ -31,6 +31,6 @@ export function rack({ services, config, disk, states, showServices = true }) {
   box.append(disk
     ? el("div", { class: "unit disk" }, el("span", { class: "tape" }, t("rack.media")),
       el("span", { class: "meta" }, t("rack.free", { size: size(disk.free) })))
-    : el("div", { class: "unit empty" }, t("rack.no_disk")));
+    : el("div", { class: "unit empty" }, t(states ? "rack.disk_gone" : "rack.no_disk")));
   return el("figure", {}, box);
 }

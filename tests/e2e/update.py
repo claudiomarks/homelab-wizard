@@ -71,7 +71,7 @@ class Scenario:
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             s = self.api("GET", "/api/install")
-            if not s["running"]:
+            if s["steps"] and not s["running"]:  # sem etapas, o que ficou pela metade ainda vai continuar
                 return s
             time.sleep(0.3)
         raise SystemExit("FALHOU: não terminou")

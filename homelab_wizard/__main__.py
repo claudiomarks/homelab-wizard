@@ -44,6 +44,7 @@ def main():
             system.docker_waits_for(store.applied["paths"].values())
     inst = Installer(store, opt)
     server = serve(App(store, Auth(store), inst, opt), opt.host, opt.port)
+    inst.guard.start()
     Watcher(store, inst).start()
     print(f"homelab-wizard {__version__}: http://{system.lan_address()}:{opt.port}", file=sys.stderr, flush=True)
     try:

@@ -1,5 +1,6 @@
 """Avisos no celular: confere a VPN e os discos de tempos em tempos e conta, pelo ntfy, o que mudou."""
 
+import contextlib
 import http.client
 import json
 import os
@@ -24,6 +25,8 @@ EVERY = 60  # segundos entre as conferências
 # Conferências seguidas com a VPN fora do ar, porque ela costuma se reconectar sozinha. O gluetun só
 # admite a queda depois de 2 a 3 minutos: o aviso sai uns 5 minutos depois dela.
 PATIENCE = 3
+# Um disco que some por menos de um minuto volta sozinho, e ninguém precisa saber.
+DISK_PATIENCE = 2
 
 
 def turn_on(store):
@@ -69,14 +72,14 @@ def send_test(store):
 
 # ---------------------------------------------------------------- discos
 
-def disks(config):
-    """{nome do aviso: uso}. Um disco que guarda as mídias e o sistema conta uma vez só."""
+def disks(config, missing=()):
+    """{nome do aviso: uso}, sem os discos que faltam. Um disco que guarda as mídias e o sistema conta uma vez só."""
+    places = [("system", "/")] + [("data" if name == "data" else "system", path)
+                                  for name, path in config["paths"].items() if name not in missing]
     found = {}
-    for use, path in (("system", "/"), ("system", config["paths"]["appdata"]), ("data", config["paths"]["data"])):
-        try:
+    for use, path in places:
+        with contextlib.suppress(OSError):  # ele pode sumir neste instante
             found.setdefault(os.stat(path).st_dev, {})[use] = path
-        except OSError:
-            pass  # a pasta sumiu: talvez o disco dela não esteja montado
     out = {}
     for uses in found.values():
         name = "disk_both" if len(uses) == 2 else "disk_" + next(iter(uses))
@@ -91,8 +94,8 @@ def low_limit(disk):
     return min(50e9, disk.total * 0.1)
 
 
-def low_disks(config):
-    return [{"name": name, "free": disk.free} for name, disk in disks(config).items() if disk.free < low_limit(disk)]
+def low_disks(config, missing=()):
+    return [{"name": name, "free": disk.free} for name, disk in disks(config, missing).items() if disk.free < low_limit(disk)]
 
 
 def size(free):
@@ -110,6 +113,7 @@ class Watcher:
     def __init__(self, store, inst):
         self.store, self.inst = store, inst
         self.vpn_out = 0  # conferências seguidas com a VPN fora do ar
+        self.disk_out = 0  # e com um disco sumido
 
     def start(self):
         threading.Thread(target=self._run, daemon=True).start()
@@ -126,12 +130,13 @@ class Watcher:
         alerts, config = self.store.get("alerts"), self.store.applied
         # Durante uma instalação ou atualização, é normal os serviços estarem parados.
         if not alerts or not config or self.inst.running:
-            self.vpn_out = 0
+            self.vpn_out = self.disk_out = 0
             return
         topic, sent = alerts["topic"], dict(alerts["sent"])
-        for look in (self._disks, self._vpn):
+        missing = self.inst.guard.missing(config)
+        for look in (self._missing, self._disks, self._vpn):
             try:
-                look(config, topic, sent)
+                look(config, topic, sent, missing)
             except WizardError as e:
                 print(f"aviso não enviado: {e}", file=sys.stderr, flush=True)  # tenta de novo na próxima
         if sent != alerts["sent"]:
@@ -139,8 +144,20 @@ class Watcher:
                 if (self.store.get("alerts") or {}).get("topic") == topic:  # a pessoa pode ter desligado no meio
                     self.store.set("alerts", {"topic": topic, "sent": sent})
 
-    def _disks(self, config, topic, sent):
-        for name, disk in disks(config).items():
+    def _missing(self, config, topic, sent, missing):
+        if missing:
+            self.disk_out += 1
+            if self.disk_out >= DISK_PATIENCE and "gone" not in sent:
+                send(topic, "disk_gone")
+                sent["gone"] = True
+            return
+        self.disk_out = 0
+        if "gone" in sent and not self.store.get("held"):  # espera os serviços ligarem
+            send(topic, "disk_back", priority=3)
+            del sent["gone"]
+
+    def _disks(self, config, topic, sent, missing):
+        for name, disk in disks(config, missing).items():
             limit = low_limit(disk)
             if disk.free > limit * 1.2:  # com folga: um download em andamento faz o espaço oscilar
                 sent.pop(name, None)
@@ -148,10 +165,12 @@ class Watcher:
                 send(topic, name, size=size(disk.free))
                 sent[name] = disk.free
 
-    def _vpn(self, config, topic, sent):
+    def _vpn(self, config, topic, sent, missing):
         if not config["vpn"]["enabled"]:
             sent.pop("vpn", None)
             return
+        if "gluetun" in self.inst.guard.waiting(config, missing):
+            return  # parado de propósito
         up = self.vpn_up()
         if up:
             self.vpn_out = 0

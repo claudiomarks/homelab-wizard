@@ -50,6 +50,7 @@ h1:focus { outline: none; }
 .layout > aside { position: sticky; top: 1.5rem; }
 .intro { display: grid; gap: .625rem; }
 .intro p { color: var(--muted); font-size: 1.125rem; }
+.intro .note p { color: inherit; font-size: inherit; }
 .stack { display: grid; gap: .875rem; }
 .actions { display: flex; gap: .75rem; flex-wrap: wrap; align-items: center; padding-top: .5rem; }
 .center { max-width: 26rem; margin: 12vh auto 0; padding: 0 1.25rem 3rem; display: grid; gap: 1.5rem; }
@@ -143,7 +144,7 @@ dl.summary dd { font-weight: 500; overflow-wrap: anywhere; }
 .apps .what { flex: 1 1 15rem; display: grid; }
 .apps .state { flex: 0 0 9rem; display: flex; gap: .5rem; align-items: center; font-size: .9375rem; }
 .apps .led { background: #6d818f; } .apps .led.on { background: var(--ok); } .apps .led.fail { background: var(--bad); } .apps .led.busy { background: #d99a00; }
-.apps .do { display: flex; gap: .5rem; }
+.apps .do { display: flex; gap: .5rem; justify-content: flex-end; min-width: 12.5rem; }
 .apps a { font-weight: 600; }
 .how { display: grid; gap: .5rem; padding-left: 1.5rem; }
 .how code { font-size: 1.0625rem; font-weight: 600; white-space: nowrap; user-select: all; }
@@ -165,6 +166,7 @@ dialog .list button:hover { background: var(--bench); }
   .top { gap: .5rem; }
   .brand { flex-basis: 100%; }
   .apps .state { flex: 1 0 7.5rem; }
+  .apps .do { min-width: 0; }
   .choice .side { text-align: left; }
   .choice.fold { flex-wrap: wrap; row-gap: 0; }
   .choice.fold .side { flex-basis: 100%; padding-left: 2.075rem; }

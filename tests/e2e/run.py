@@ -70,7 +70,7 @@ def restore_tags(before):
 
 def pull(ref):
     """Baixa só o que falta; o registro às vezes recusa por excesso de pedidos."""
-    for wait in (0, 3, 10):
+    for wait in (0, 3, 10, 30):
         time.sleep(wait)
         if not subprocess.run(["docker", "image", "inspect", ref], capture_output=True).returncode:
             return

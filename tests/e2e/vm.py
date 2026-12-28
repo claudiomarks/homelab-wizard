@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Do Ubuntu Server recém-instalado ao painel, em uma máquina virtual com discos próprios e queda de energia.
+"""Do Ubuntu Server recém-instalado ao painel, em uma máquina virtual com um disco USB que some e volta e queda de energia.
 
 É o único teste em que o install.sh instala o Docker, o assistente roda como root e as portas e pastas são as
 padrão. A máquina vive em um container e some com ele. Com /dev/kvm leva poucos minutos; sem ele, a emulação é
@@ -26,7 +26,7 @@ DOCKERFILE = """FROM ubuntu:26.04
 RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
  qemu-system-x86 qemu-utils cloud-image-utils openssh-client >/dev/null
 """
-# Três discos: o do sistema, um para as mídias e um sem formatação, que a ferramenta não pode tocar.
+# Três discos: o do sistema, um USB para as mídias e um sem formatação, que a ferramenta não pode tocar.
 START = r"""set -e; mkdir /vm; cd /vm
 ssh-keygen -q -t ed25519 -N '' -f key
 printf '#cloud-config\nssh_authorized_keys: ["%s"]\n' "$(cat key.pub)" > user-data
@@ -34,13 +34,15 @@ cloud-localds seed.img user-data
 qemu-img create -q -f qcow2 -b /ubuntu.img -F qcow2 system.qcow2 60G
 qemu-img create -q -f qcow2 media.qcow2 60G
 qemu-img create -q -f qcow2 blank.qcow2 60G
-exec qemu-system-x86_64 -accel kvm -accel tcg,thread=multi -cpu max -smp "$CPUS" -m 6G -display none \
+exec qemu-system-x86_64 -accel kvm -accel tcg,thread=multi -cpu max -smp "$CPUS" -m 6G -device qemu-xhci -display none \
   -serial file:serial.log -monitor unix:monitor,server,nowait \
   -nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$SSH-:22,hostfwd=tcp:127.0.0.1:$PAGE-:7575" \
   -drive file=system.qcow2,if=none,id=system,cache=unsafe -device virtio-blk-pci,drive=system,bootindex=0 \
   -drive file=seed.img,if=virtio,format=raw -drive file=blank.qcow2,if=virtio,cache=unsafe \
   -blockdev qcow2,node-name=media,file.driver=file,file.filename=media.qcow2 -device $MEDIA"""
-MEDIA = "virtio-blk-pci,drive=media,id=media,serial=media"
+MEDIA = "usb-storage,drive=media,id=media,serial=media,removable=off"
+DISK = "/dev/disk/by-id/usb-QEMU_QEMU_HARDDISK_media-0:0"
+NEED_MEDIA = {"deluge", "sonarr", "radarr", "jellyfin", "lidarr", "bazarr"}
 MONITOR = """import socket, sys
 s = socket.socket(socket.AF_UNIX); s.connect("/vm/monitor"); s.settimeout(30)
 for text in ("", sys.argv[1] + "\\n"):
@@ -119,14 +121,15 @@ class Machine:
             subprocess.run(["docker", "exec", NAME, "python3", "-c", MONITOR, command], check=True, timeout=60)
             time.sleep(5)  # o sistema leva um instante para soltar um disco
 
-    def power_cut(self, late):
-        """Corta a energia. Na volta, o disco das mídias só aparece depois de `late` segundos."""
+    def power_cut(self):
+        """Corta a energia. Na volta, falta o disco das mídias. Devolve o que espera o servidor ligar."""
         before = self.boot_id()
         self.sh("sync")
-        self.monitor("device_del media", "system_reset")
-        time.sleep(late)
+        self.monitor("stop", "system_reset", "device_del media", "cont")  # congelado, para o sistema não ver o disco sair
+        return lambda: until(lambda: (now := self.boot_id()) and now != before, 90)
+
+    def plug(self):
         self.monitor(f"device_add {MEDIA}")
-        return until(lambda: (now := self.boot_id()) and now != before, 90)
 
 
 def install_sh(vm):
@@ -145,8 +148,7 @@ def install_sh(vm):
 
 def set_up(vm, code, conf):
     """O que a pessoa faz na página: monta um disco que veio de outro computador e instala os serviços nele."""
-    disk = "/dev/disk/by-id/virtio-media"
-    assert vm.sh(f"echo ',,L' | sudo sfdisk -q {disk} && sudo udevadm settle && sudo mkfs.ext4 -q -L filmes {disk}-part1 && sudo udevadm settle")[0] == 0
+    assert vm.sh(f"echo ',,L' | sudo sfdisk -q {DISK} && sudo udevadm settle && sudo mkfs.ext4 -q -L filmes {DISK}-part1 && sudo udevadm settle")[0] == 0
     api = Api(PAGE)
     assert api("POST", "/api/login", {"code": code}).get("ok")
     system = api("GET", "/api/system")
@@ -173,13 +175,31 @@ def set_up(vm, code, conf):
 
 def everything_up(vm, api):
     """O painel aceita a senha e todos os serviços atendem; ligado, um container ainda pode estar iniciando."""
-    if not api("GET", "/api/session")["authenticated"]:
-        api("POST", "/api/login", {"username": USER, "password": PASSWORD})
-    services = api("GET", "/api/panel")["services"]
+    services = panel(api)["services"]
     ports = " ".join(str(s["port"]) for s in services if s["port"])
     answer = "curl -s -o /dev/null -m 20 -w '%{http_code}' http://127.0.0.1:$p | grep -q '^[1-4]'"
     return (all(s["state"] == "running" and s["health"] in ("", "healthy") for s in services)
             and vm.sh(f"for p in {ports}; do {answer} || exit 1; done")[0] == 0)
+
+
+def panel(api):
+    if not api("GET", "/api/session")["authenticated"]:
+        api("POST", "/api/login", {"username": USER, "password": PASSWORD})
+    return api("GET", "/api/panel")
+
+
+def waiting(vm, api):
+    """Sem o disco, param os serviços das mídias, e só eles."""
+    states = {s["name"]: s["state"] for s in panel(api)["services"]}
+    out = vm.sh("sudo docker ps -a --format '{{.State}} {{.Label \"com.docker.compose.service\"}}'")[1].split()
+    stopped = {name for state, name in zip(out[::2], out[1::2]) if state != "running"}
+    return stopped == NEED_MEDIA == {n for n, s in states.items() if s == "waiting"}
+
+
+def sees_media(vm):
+    code, out = vm.sh("set -- $(sudo docker ps -q --filter volume=/mnt/filmes/data); [ $# -gt 3 ] && "
+                      "for c; do sudo docker exec $c ls -d /data/torrents || exit 1; done")
+    return check("e todos enxergam o disco", code == 0, out)
 
 
 def verify(vm):
@@ -208,11 +228,45 @@ def main():
         api = set_up(vm, install_sh(vm), a.vpn)
         check("cada serviço está configurado", verify(vm))
         # O disco demora mais do que o Docker levaria para subir, e menos do que o minuto e meio em que o systemd desiste dele.
-        check("a energia cai e volta", vm.power_cut(late=45 if KVM else 75))
-        check("tudo volta sozinho", until(lambda: everything_up(vm, api), 180), api("GET", "/api/panel"))
-        code, out = vm.sh("set -- $(sudo docker ps -q --filter volume=/mnt/filmes/data); [ $# -gt 3 ] && "
-                          "for c; do sudo docker exec $c ls -d /data/torrents || exit 1; done")
-        check("e enxerga o disco que demorou", code == 0, out)
+        back = vm.power_cut()
+        time.sleep(45 if KVM else 75)
+        vm.plug()
+        check("a energia cai, e o disco demora", back())
+        check("tudo volta sozinho", until(lambda: everything_up(vm, api), 180), panel(api))
+        sees_media(vm)
+
+        check("a energia cai, e o disco não volta", vm.power_cut()())
+        check("os serviços das mídias esperam por ele, e os outros ligam", until(lambda: waiting(vm, api), 240), panel(api))
+        lost = panel(api)["missing"]
+        check("o painel diz que ele sumiu", [(m["state"], m["disk"]) for m in lost] == [("gone", "/mnt/filmes")], lost)
+        check("nada foi criado no lugar dele", vm.sh("ls -A /mnt/filmes") == (0, ""), vm.sh("ls -RA /mnt/filmes")[1])
+        vm.plug()
+        check("o disco aparece, e tudo volta sozinho", until(lambda: everything_up(vm, api), 180), panel(api))
+        sees_media(vm)
+
+        # Um compartilhamento, por exemplo, mantém a pasta aberta, e o sistema não consegue desmontar o disco que saiu.
+        assert vm.sh("sudo systemd-run -q sh -c 'cd /mnt/filmes/data && exec sleep infinity'")[0] == 0
+        vm.monitor("device_del media")
+        check("o cabo sai com o disco em uso, e os serviços das mídias param", until(lambda: waiting(vm, api), 180), panel(api))
+        vm.plug()
+        check("o cabo volta, e tudo também", until(lambda: everything_up(vm, api), 180), panel(api))
+        sees_media(vm)
+
+        # Uma pasta estragada, como a que uma queda durante uma gravação pode deixar.
+        code, out = vm.sh("sudo mkdir /mnt/filmes/estragada && sync && sudo umount /mnt/filmes")
+        check("a pessoa desmonta o disco, e os serviços das mídias param", code == 0 and until(lambda: waiting(vm, api), 180), out or panel(api))
+        code, out = vm.sh(f"D={DISK}-part1; B=$(sudo debugfs -R 'blocks /estragada' $D 2>/dev/null) && sudo udevadm settle && "
+                          "sudo dd if=/dev/urandom of=$D bs=4096 seek=$B count=1 conv=fsync && sudo debugfs -w -R 'ssv state 2' $D && sudo udevadm settle")
+        assert code == 0, out
+        vm.monitor("device_del media")
+        vm.plug()  # o sistema só confere o disco de novo quando ele é reconectado
+        until(lambda: panel(api)["missing"][0]["state"] == "refused", 60)
+        lost, answer = panel(api)["missing"][0], api("POST", "/api/panel/disk")
+        check("ele não abre, e o painel diz como reparar", (answer.get("error"), lost["state"]) == ("disk_refused", "refused")
+              and "INCONSISTENCY" in lost["detail"] and lost["repair"].startswith("sudo fsck -y /dev/"), (answer, lost))
+        vm.sh(lost["repair"], timeout=300)
+        check("reparado, o botão monta, e tudo volta", api("POST", "/api/panel/disk").get("ok") and until(lambda: everything_up(vm, api), 180), panel(api))
+        sees_media(vm)
         check("cada serviço continua configurado", verify(vm))
     finally:
         if not a.keep:

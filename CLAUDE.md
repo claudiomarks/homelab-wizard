@@ -19,12 +19,12 @@ tests/e2e/fake-vpn.sh up /caminho/wg.conf
 python3 tests/e2e/run.py --vpn /caminho/wg.conf --keep && python3 tests/e2e/verify.py
 python3 tests/e2e/run.py --clean && tests/e2e/fake-vpn.sh down
 tests/e2e/install-in-container.sh 24.04      # e 22.04, 26.04
-python3 tests/e2e/vm.py 24.04 --vpn /caminho/wg.conf   # do Ubuntu recém-instalado ao painel, com queda de energia; sem /dev/kvm, leva mais de meia hora
+python3 tests/e2e/vm.py 24.04 --vpn /caminho/wg.conf   # do Ubuntu recém-instalado ao painel, com queda de energia e disco arrancado; sem /dev/kvm, leva cerca de uma hora
 python3 tests/e2e/browser.py /caminho/telas --vpn /caminho/wg.conf   # página inteira em um navegador
 python3 tests/e2e/update.py                  # ao mexer em atualização, backup ou volta; --part roda só um pedaço
 python3 tests/e2e/audio.py                   # ao mexer em perfis, regras de idioma ou preferências do Jellyfin; --tag develop testa a próxima versão dos apps
 python3 tests/e2e/providers.py               # ao mexer em provedores ou credenciais de VPN
-python3 tests/e2e/alerts.py --vpn /caminho/wg.conf   # ao mexer nos avisos; sem --vpn, só a parte do disco
+python3 tests/e2e/alerts.py --vpn /caminho/wg.conf   # ao mexer nos avisos ou em guard.py; sem --vpn, só a parte do disco cheio
 python3 tests/e2e/password.py                # ao mexer na senha ou no login de um serviço; com e sem --vpn podem rodar juntos
 ```
 
@@ -36,6 +36,7 @@ O GitHub roda esses testes a cada envio para `main` e toda segunda-feira. O resu
 - `homelab_wizard/catalog.py`: serviços, imagens, portas, qualidades e provedores de VPN. Comece por aqui para adicionar um serviço.
 - `compose.py`: gera `compose.yaml` e `.env`. `installer.py`: etapas da instalação. `settings.py`: valida o que vem da página.
 - `backup.py`: cópia e volta dos ajustes. As etapas que param e religam os serviços ficam em `installer.py`.
+- `guard.py`: a falta de um disco. Uma thread confere as pastas a cada 10 segundos, para os serviços que precisam da que sumiu, monta o disco quando ele volta e os religa. É ela também que, ao ligar, continua o que ficou pela metade.
 - `alerts.py`: avisos no celular. Uma thread confere a VPN e os discos a cada minuto.
 - `system.py`: discos, pastas, portas e GPU. `vpn.py`: lê o `.conf` do WireGuard.
 - `server.py`: HTTP e rotas. `auth.py`: código, senha e sessões. `state.py`: estado em `/var/lib/homelab-wizard`.
@@ -50,12 +51,14 @@ O GitHub roda esses testes a cada envio para `main` e toda segunda-feira. O resu
 - **Stack dos outros:** nunca sobrescrever um compose sem a marca `# Gerado pelo homelab-wizard`. Não usar `container_name`, para não colidir com containers existentes.
 - **Etapas repetíveis:** cada `step_*` roda de novo após uma falha ou ao mudar a configuração. Procure antes de criar.
 - **Atualizar só com backup:** o único caminho que troca a versão de um serviço é `update_pull` → `backup` → `start`. Nenhuma outra etapa pode baixar uma imagem que já existe.
-- **Parar os serviços:** antes, grave o `job` no estado; se o servidor cair, `_recover()` termina ou desfaz ao ligar.
+- **Parar os serviços:** antes, grave no estado o motivo: `job` em uma operação, `held` na falta de um disco. O Docker não religa sozinho o que foi parado; ao ligar, `resume()` termina, desfaz ou espera o disco.
+- **Ligar os serviços:** todo caminho novo que os liga chama antes `guard.require()`. Com um disco faltando, eles veriam uma pasta vazia.
 - **Segredos:** ficam em `secrets.json` e `.env` (0600), nunca no `compose.yaml`, nos registros ou na resposta da API. Valor sensível novo entra em `Installer._sensitive()`.
 - **Avisos no celular:** passam por um serviço de terceiros, e quem souber o tópico os lê. Nunca inclua títulos, endereços, IPs ou nomes.
 - **Disco cheio:** o painel precisa ligar e aceitar o login sem conseguir gravar nada, porque é ali que a pessoa vai olhar. Um teste confere.
 - **Senha em texto:** existe só durante uma instalação ou troca de senha e é apagada no fim.
 - **Serviço com login próprio:** entra em `WITH_PASSWORD` e ganha um `password_change()`. Sem isso, a troca de senha o deixaria com a antiga.
+- **Testes rápidos:** nunca mudam o computador de quem os roda, que pode ter um media server ligado. `Barrier` recusa todo comando fora da lista dela. Um teste que liga o programa inteiro passa `--project` e `--stack-dir`: os valores padrão são os da stack de verdade.
 - **Rotas:** toda rota nova exige sessão, salvo motivo forte; um teste confere isso.
 - **Página:** use `el()`, que insere texto como texto. Nunca `innerHTML`. A CSP proíbe script e estilo inline.
 - **Textos:** todos em `web/i18n/pt-BR.json`. Erro novo é `WizardError("codigo")` com a chave `error.codigo`; um teste confere. O texto diz o que houve e o que fazer.
@@ -77,7 +80,7 @@ O GitHub roda esses testes a cada envio para `main` e toda segunda-feira. O resu
 - O Seerr nunca escolhe entre dois Sonarr: pedidos de anime vão para o servidor padrão. Dentro dele, separa pela palavra-chave de anime do TMDB e usa `activeAnimeDirectory`.
 - Animes têm três modos: `anime_folder` (pasta própria no Sonarr comum), `services.sonarr_anime` (segundo Sonarr) ou nenhum. `libraries()` traduz isso em pastas, com a chave `sonarr_anime` nos dois primeiros.
 - Opção nova na configuração entra em `DEFAULT_CONFIG`: instalações e backups antigos não a têm e são completados por `state.complete()`. Se o padrão mudaria o que a pessoa já usa, copie ali o valor antigo.
-- O registro do GitHub recusa downloads de vez em quando ("retry-after"). Baixe imagens sempre por `insist()`.
+- O registro do GitHub recusa downloads de vez em quando ("retry-after"), às vezes vários seguidos. Baixe imagens sempre por `_download()` ou `insist()`: pedir todas de novo a cada recusa quase nunca dá certo.
 - Uma pasta que a imagem declara como volume e o compose não monta vira um volume anônimo, que sobra a cada `down`. Monte todas; o `verify.py` confere.
 - O gluetun termina quando recusa a configuração; `vpn_error()` mostra o motivo que ele deu.
 - O Deluge só aceita labels com `a-z`, `0-9` e `-`: `sonarr_anime` vira `sonarr-anime`.
@@ -103,10 +106,17 @@ O GitHub roda esses testes a cada envio para `main` e toda segunda-feira. O resu
 - O Watchtower usa escopo próprio para nunca atualizar containers de outras stacks.
 - O WireGuard roda no kernel: parar ou pausar o container de `fake-vpn.sh` não derruba o túnel. Use `ip link set wg0 down` dentro dele.
 - Dois gluetun com a mesma chave WireGuard derrubam um ao outro. Não rode duas stacks de teste com o mesmo `wg.conf`.
-- Um disco montado com `nofail` não segura ninguém. Se ele demorar, os serviços sobem antes e ficam com uma pasta vazia até reiniciar, mesmo que o disco apareça depois. Por isso `docker_waits_for()` faz o Docker esperar por ele. É `After`, e não `RequiresMountsFor`: sem o disco, o Docker precisa ligar assim mesmo.
+- Um disco montado com `nofail` não segura ninguém. Se ele demorar, os serviços sobem antes e ficam com uma pasta vazia até reiniciar, mesmo que o disco apareça depois. Por isso `docker_waits_for()` faz o Docker esperar por ele. É `After`, e não `RequiresMountsFor`: sem o disco, o Docker precisa ligar assim mesmo, por causa dos outros serviços.
+- Quando o cabo sai, o systemd desmonta o disco; quando volta, ninguém o monta. `guard.py` tenta uma vez por conexão, que ele reconhece pelo inode em `/dev`: muda a cada vez que o disco é conectado e continua igual quando a pessoa só o desmontou.
+- Se um programa do servidor estiver com a pasta aberta, como um compartilhamento, o systemd não consegue desmontar o disco que saiu e continua a listá-lo como montado. Na volta, ele ganha outro nome em `/dev`, e a montagem antiga impede a nova. Por isso `mounts()` confere se o dispositivo ainda existe, e `guard.py` solta a montagem morta. Só vale para um dispositivo que já esteve em `/dev`: dentro de um container LXC, os discos do servidor nunca aparecem lá.
+- Um container que estava ligado quando o disco saiu só enxerga o disco de volta depois de reiniciar.
+- Para religar, `resume()` usa `docker start`. O `up` poderia trocar uma versão sem backup, e o `compose start` desiste de todos se o gluetun não estiver saudável.
+- Sem `create_host_path: False`, o Docker cria no disco do sistema, como root, a pasta que falta. Por isso toda pasta entra no compose por `_folder()` e é criada antes por `_make_folders()`; um teste confere. Instalações anteriores à 0.9.0 só ganham essa opção quando a configuração é reaplicada; até lá, quem as protege é só `guard.py`.
+- `_up()` já grava as pastas novas em `applied`, antes de a instalação terminar: se uma etapa seguinte falhar, são elas que os containers usam.
+- Depois de uma queda durante uma gravação, o `ntfs3` recusa o disco até alguém rodar `ntfsfix -d`. Em ext4, o systemd confere o disco uma vez por conexão e repara sozinho o que é seguro; quando não basta, o motivo fica no registro de `systemd-fsck@…`, e não no da montagem.
 - Sem login no GitHub, só se veem as etapas e as anotações de uma execução. `.github/falhou.json` transforma em anotação cada linha que começa com `FALHOU`; os testes devem escrever as falhas assim.
 - `vm.py` usa portas e pastas padrão dentro da máquina virtual. O Docker de lá escolhe as mesmas redes que o de fora, e por isso `fake-vpn.sh` usa uma faixa própria.
 
 ## Sem cobertura de teste
 
-Instalação do driver NVIDIA com reinício, discos físicos (só virtuais, em `vm.py`), aceleração Intel e AMD, conexão com provedores de VPN reais, Watchtower em uso, chegada de um aviso a um celular de verdade e ARM. Diga isso ao mudar essas partes.
+Instalação do driver NVIDIA com reinício, discos físicos (só virtuais, em `vm.py`), pastas da rede, aceleração Intel e AMD, conexão com provedores de VPN reais, Watchtower em uso, chegada de um aviso a um celular de verdade e ARM. Diga isso ao mudar essas partes.
