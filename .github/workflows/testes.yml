@@ -1,0 +1,103 @@
+# Roda os testes em máquinas do GitHub, criadas na hora e apagadas depois. Nada daqui chega ao servidor de alguém.
+name: Testes
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md"]
+  pull_request:
+    paths-ignore: ["**.md"]
+  workflow_dispatch:
+  schedule:
+    # Toda segunda-feira, às 6h de Brasília: os serviços lançam versões que podem quebrar a instalação sem nada mudar aqui.
+    - cron: "0 9 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: testes-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rapidos:
+    name: Testes rápidos, Ubuntu ${{ matrix.ubuntu }}
+    runs-on: ubuntu-${{ matrix.ubuntu }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["22.04", "24.04", "26.04"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Preparar
+        run: |
+          echo "::add-matcher::.github/falhou.json"
+          sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml
+      - name: Testes sem Docker
+        run: /usr/bin/python3 -m unittest discover -s tests
+      - name: Scripts
+        run: shellcheck install.sh tests/e2e/*.sh
+      - name: JavaScript
+        run: for f in homelab_wizard/web/*.js; do node --input-type=module --check < "$f"; done
+
+  servidor:
+    name: Servidor novo, Ubuntu ${{ matrix.ubuntu }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["22.04", "24.04", "26.04"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Preparar
+        run: |
+          echo "::add-matcher::.github/falhou.json"
+          sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml
+          tests/e2e/fake-vpn.sh up wg.conf
+      - name: Instalar, reiniciar e conferir
+        run: python3 tests/e2e/vm.py ${{ matrix.ubuntu }} --vpn wg.conf
+
+  servicos:
+    name: ${{ matrix.nome }}
+    runs-on: ubuntu-${{ matrix.ubuntu || '24.04' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - nome: Página no navegador
+            teste: browser.py telas --vpn wg.conf --axe axe.min.js
+          - nome: Dublado e legendado
+            teste: audio.py
+          - nome: Avisos no celular
+            teste: alerts.py --vpn wg.conf
+          - nome: Provedores de VPN
+            teste: providers.py
+          - nome: Troca de senha, com VPN
+            teste: password.py --vpn wg.conf
+          - nome: Troca de senha, sem VPN
+            teste: password.py
+          - nome: Atualizar e voltar
+            teste: update.py --vpn wg.conf
+          # O Docker guarda as imagens de outro jeito a partir da versão 29, que é a desta máquina.
+          - nome: Atualizar e voltar, Docker novo
+            teste: update.py --vpn wg.conf
+            ubuntu: "26.04"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Preparar
+        run: |
+          echo "::add-matcher::.github/falhou.json"
+          sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml
+          tests/e2e/fake-vpn.sh up wg.conf
+          curl -fsSL https://registry.npmjs.org/axe-core/-/axe-core-4.14.1.tgz | tar -xzO package/axe.min.js > axe.min.js
+      - name: ${{ matrix.nome }}
+        run: python3 tests/e2e/${{ matrix.teste }}

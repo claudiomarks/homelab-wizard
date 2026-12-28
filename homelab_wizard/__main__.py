@@ -1,10 +1,12 @@
 import argparse
+import contextlib
 import os
 import sys
 
 from . import __version__, system
 from .alerts import Watcher
 from .auth import Auth, hash_secret, new_setup_code, normalize_code
+from .errors import WizardError
 from .installer import Installer
 from .server import App, serve
 from .state import Store
@@ -37,6 +39,9 @@ def main():
             config["timezone"] = system.timezone()
         if config != store.config:
             store.set_config(config)
+    if store.applied:
+        with contextlib.suppress(OSError, WizardError):  # vale também para quem instalou antes da 0.8.1
+            system.docker_waits_for(store.applied["paths"].values())
     inst = Installer(store, opt)
     server = serve(App(store, Auth(store), inst, opt), opt.host, opt.port)
     Watcher(store, inst).start()

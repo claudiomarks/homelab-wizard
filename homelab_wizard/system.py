@@ -19,6 +19,7 @@ MOUNTABLE = {"ext4": "defaults,nofail", "ext3": "defaults,nofail", "xfs": "defau
              "exfat": "nofail,uid={uid},gid={gid},umask=002"}
 NO_HARDLINK = {"exfat", "vfat", "msdos"}
 FSTAB = "/etc/fstab"
+DOCKER_ORDER = "/etc/systemd/system/docker.service.d/homelab-wizard.conf"
 MOUNT_ROOT = "/mnt"
 GPU_VENDORS = {"10de": "nvidia", "8086": "intel", "1002": "amd"}
 
@@ -156,6 +157,29 @@ def location(path):
     return {"path": path, "exists": os.path.isdir(path), "mountpoint": fs["target"], "fstype": fs["fstype"],
             "free": usage.free, "total": usage.total, "system_disk": fs["target"] == "/",
             "hardlinks": fs["fstype"] not in NO_HARDLINK}
+
+
+def docker_waits_for(paths):
+    """Ao ligar o servidor, o Docker passa a esperar pelos discos onde ficam estas pastas.
+
+    Um disco montado com `nofail` não segura ninguém: se demorar, os serviços sobem antes e ficam com uma
+    pasta vazia até o próximo reinício. Se ele não aparecer, o systemd desiste em um minuto e meio.
+    """
+    if os.geteuid() != 0:
+        return
+    mounts = sorted({location(p)["mountpoint"] for p in paths} - {"/"})
+    if not mounts:
+        return
+    units = run(["systemd-escape", "-p", "--suffix=mount", *mounts]).stdout.strip()
+    text = f"# Gerado pelo homelab-wizard: o Docker espera o disco das mídias.\n[Unit]\nAfter={units}\n"
+    if os.path.exists(DOCKER_ORDER):
+        with open(DOCKER_ORDER) as f:
+            if f.read() == text:
+                return
+    os.makedirs(os.path.dirname(DOCKER_ORDER), exist_ok=True)
+    with open(DOCKER_ORDER, "w") as f:
+        f.write(text)
+    run(["systemctl", "daemon-reload"], check=False)
 
 
 def check_storage(data, appdata):

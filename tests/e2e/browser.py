@@ -49,7 +49,7 @@ def host():
             return subprocess.run(["docker", "run", "--rm", "--network", "host", "--ipc", "host", "--user",
                                    f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp", *sum((["-e", f"{k}={v}"] for k, v in env.items()), []),
                                    "-v", f"{HERE}:/e2e:ro", "-v", f"{out}:/out", "-v", f"{box.work}:/work:ro",
-                                   IMAGE, "python3", "/e2e/browser.py"], timeout=600).returncode
+                                   IMAGE, "python3", "/e2e/browser.py"], timeout=1800).returncode
         finally:
             box.clean()
 
@@ -110,7 +110,7 @@ class Page:
     def installed(self, where):
         """Espera a instalação acabar em `where`; uma falha dela encerra o teste com a mensagem da tela."""
         started = time.time()
-        while time.time() - started < 120:
+        while time.time() - started < 900:  # a primeira vez baixa tudo
             if self.g.get_by_role("heading", level=1, name=where).count():
                 return self.check(f"instalado em {time.time() - started:.0f}s", True)
             if self.g.get_by_role("heading", level=1, name=re.compile("parou")).count():

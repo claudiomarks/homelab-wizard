@@ -5,13 +5,14 @@ set -euo pipefail
 NAME=hwtest-wgserver
 NET=hwtest-wan
 PORT=51999
-# O Docker isola uma bridge da outra; por isso o cliente chega pela porta publicada
-# na interface interna do host (docker0), que não fica visível na rede local.
-HOST_IP=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
+# O Docker isola uma bridge da outra; por isso o cliente chega pela porta publicada no endereço do host
+# nesta rede, que não fica visível na rede local. Ele fica fora das faixas que o Docker escolhe sozinho:
+# na máquina virtual de vm.py, que tem o próprio Docker, uma delas apontaria para outro lugar.
+HOST_IP=10.77.0.1
 case "${1:-}" in
   up)
     out=${2:?informe o arquivo de saída}
-    docker network create "$NET" >/dev/null
+    docker network create --subnet "${HOST_IP%.*}.0/24" --gateway "$HOST_IP" "$NET" >/dev/null
     docker run -d --name "$NAME" --network "$NET" --cap-add NET_ADMIN \
       -p "$HOST_IP:$PORT:51820/udp" \
       --sysctl net.ipv4.ip_forward=1 alpine:3.22 sh -c '

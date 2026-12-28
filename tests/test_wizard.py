@@ -542,6 +542,26 @@ class MountTest(Case):
             self.assertFalse(os.path.exists(self.tmp.name + "/midias"))
             self.assertEqual("umount" in self.calls, step == "findmnt")
 
+    def test_docker_waits_for_the_disk(self):
+        order, where = self.tmp.name + "/docker.service.d/ordem.conf", {"/mnt/hd/data": "/mnt/hd", "/opt/appdata": "/"}
+
+        def run(cmd, **kw):
+            self.calls.append(cmd[0])
+            return types.SimpleNamespace(stdout=" ".join(m[1:].replace("/", "-") + ".mount" for m in cmd[3:]))
+        with mock.patch.object(system, "DOCKER_ORDER", order), mock.patch.object(system, "run", run), \
+                mock.patch.object(system, "location", lambda p: {"mountpoint": where[p]}), \
+                mock.patch.object(system.os, "geteuid", lambda: 0):
+            for _ in range(2):  # repetir não muda nada
+                system.docker_waits_for(where)
+            with open(order) as f:
+                text = f.read()
+            self.assertIn("[Unit]\nAfter=mnt-hd.mount\n", text)
+            self.assertEqual(self.calls.count("systemctl"), 1)
+            where["/mnt/hd/data"] = "/"  # o disco não apareceu desta vez: da próxima, ainda é preciso esperar
+            system.docker_waits_for(where)
+            with open(order) as f:
+                self.assertEqual(f.read(), text)
+
     def test_refusals(self):
         self.fails("disk_unavailable", system.mount_disk, "raw", "x", 1, 1, self.runner())
         self.fails("mount_name_invalid", system.mount_disk, "abc", "../etc", 1, 1, self.runner())
@@ -1202,8 +1222,10 @@ class FullDiskTest(Case):
             argv = ["homelab_wizard", "serve", "--state-dir", d, "--uid", "1000", "--gid", "1000"]
             with mock.patch.object(state, "write_private", side_effect=OSError(28, "No space left on device")), \
                     mock.patch.object(sys, "argv", argv), mock.patch.object(__main__, "serve") as serve, \
+                    mock.patch.object(system, "docker_waits_for", side_effect=OSError(28, "No space left on device")) as order, \
                     mock.patch.object(__main__, "Watcher"), contextlib.redirect_stderr(io.StringIO()):
                 __main__.main()
+            order.assert_called_once()
             serve.return_value.serve_forever.assert_called_once()
 
 

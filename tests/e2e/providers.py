@@ -15,6 +15,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from homelab_wizard import vpn  # noqa: E402
 from homelab_wizard.catalog import GLUETUN_IMAGE, VPN_PROVIDERS  # noqa: E402
+from run import pull  # noqa: E402
 
 # O gluetun só valida a configuração se houver rota padrão. Esta não leva a lugar nenhum.
 FAKE_ROUTE = ("ip link add dummy0 type dummy && ip addr add 10.9.9.2/24 dev dummy0 && ip link set dummy0 up && "
@@ -49,6 +50,7 @@ def try_provider(provider, kind, countries):
 
 
 def main():
+    pull(GLUETUN_IMAGE)
     cases = [(p, k, c) for p, kinds in VPN_PROVIDERS.items() for k in kinds for c in ("", "Netherlands")]
     with concurrent.futures.ThreadPoolExecutor(6) as pool:
         results = list(pool.map(lambda c: try_provider(*c), cases))

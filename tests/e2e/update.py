@@ -67,7 +67,7 @@ class Scenario:
         with open(f"{w}/state/secrets.json") as f:
             self.sonarr = Arr("sonarr", self.ports["sonarr"], json.load(f)["api_keys"]["sonarr"])
 
-    def finish(self, seconds=240):
+    def finish(self, seconds=900):  # a primeira instalação baixa tudo
         end = time.monotonic() + seconds
         while time.monotonic() < end:
             s = self.api("GET", "/api/install")

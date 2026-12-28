@@ -22,6 +22,7 @@ sys.path.insert(0, ROOT)
 from homelab_wizard.apps import arr, jellyfin  # noqa: E402
 from homelab_wizard.apps.http import Client  # noqa: E402
 from homelab_wizard.catalog import profile_name  # noqa: E402
+from run import pull  # noqa: E402
 
 KEY = "0123456789abcdef0123456789abcdef"
 PASSWORD = "Senha-de-teste-1"
@@ -116,9 +117,10 @@ def start(work):
            "-v", f"{ROOT}/tests/e2e/fake-indexer.py:/indexer.py:ro", "-v", f"{work}/indexer:/data",
            "python:3.10-alpine", "python", "-u", "/indexer.py")
     for name, port in PORTS.items():
+        image = f"lscr.io/linuxserver/{name}:{'latest' if name == 'jellyfin' else TAG}"
+        pull(image)
         docker("run", "-d", "--name", f"hwaudio-{name}", "--network", "hwaudio", "-p", f"127.0.0.1:{port}:{INNER[name]}",
-               *user, "-e", f"{name.upper()}__AUTH__APIKEY={KEY}", "-v", f"{work}/media:/m",
-               f"lscr.io/linuxserver/{name}:{'latest' if name == 'jellyfin' else TAG}")
+               *user, "-e", f"{name.upper()}__AUTH__APIKEY={KEY}", "-v", f"{work}/media:/m", image)
 
 
 def video(path, audio, subtitles=()):

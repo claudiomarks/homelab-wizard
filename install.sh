@@ -28,8 +28,10 @@ uninstall() {
 }
 
 apt_install() {
-  DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
-    apt-get -o DPkg::Lock::Timeout=300 install -y -qq "$@" >/dev/null
+  # O Ubuntu Server enche a tela de avisos em inglês sobre o que reiniciar; só interessam se algo falhar.
+  local output
+  output=$(DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a \
+    apt-get -o DPkg::Lock::Timeout=300 install -y -qq "$@" 2>&1) || { printf '%s\n' "$output" >&2; return 1; }
 }
 
 install_docker() {

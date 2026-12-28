@@ -388,6 +388,7 @@ class Installer:
         for path in dirs + app_dirs[1:]:
             if not system.writable_by(path, uid, gid):
                 raise WizardError("path_not_writable", path=path, uid=uid)
+        system.docker_waits_for(config["paths"].values())
 
     def step_files(self, config):
         compose.write(self.opt.stack_dir, *self.build(config))

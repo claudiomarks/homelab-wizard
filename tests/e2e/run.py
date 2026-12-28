@@ -75,7 +75,7 @@ def pull(ref):
         if not subprocess.run(["docker", "image", "inspect", ref], capture_output=True).returncode:
             return
         subprocess.run(["docker", "pull", "-q", ref], stdout=subprocess.DEVNULL)
-    raise SystemExit(f"não consegui baixar {ref}")
+    raise SystemExit(f"FALHOU: não consegui baixar {ref}")
 
 
 class Ntfy:
@@ -96,7 +96,7 @@ class Ntfy:
                 return self
             except OSError:
                 time.sleep(0.1)
-        raise SystemExit("o servidor ntfy de teste não subiu")
+        raise SystemExit("FALHOU: o servidor ntfy de teste não subiu")
 
     def __exit__(self, *exc):
         subprocess.run(["docker", "rm", "-f", self.NAME], capture_output=True)
@@ -174,7 +174,7 @@ class Sandbox:
     def serve(self, env=None):
         with socket.socket() as probe:
             if probe.connect_ex(("127.0.0.1", self.port)) == 0:
-                raise SystemExit(f"a porta {self.port} já está em uso; o teste falaria com outro programa")
+                raise SystemExit(f"FALHOU: a porta {self.port} já está em uso; o teste falaria com outro programa")
         start = ["-c", f"from homelab_wizard import __main__, alerts\n{self.setup}\n__main__.main()"] if self.setup else ["-m", "homelab_wizard"]
         self.server = subprocess.Popen(
             [sys.executable, *start, "serve", "--state-dir", f"{self.work}/state", "--stack-dir", f"{self.work}/stack", "--project", self.project, "--port",
@@ -189,6 +189,23 @@ class Sandbox:
                 break
             except OSError:
                 time.sleep(0.1)
+
+
+def follow(api):
+    """Instala e mostra cada etapa até a última."""
+    assert api("POST", "/api/install").get("ok")
+    seen, printed = 0, set()
+    while True:
+        s = api("GET", f"/api/install?since={seen}")
+        seen = s["log"][-1][0] if s["log"] else seen
+        for step in s["steps"]:
+            if step["status"] in ("done", "failed", "reboot") and step["id"] not in printed:
+                printed.add(step["id"])
+                print(f"{step['status']:7} {step['id']} {step.get('seconds', '')}s {step.get('note', '')}", flush=True)
+        if not s["running"]:
+            print("fase:", s["phase"], s["error"] or "")
+            return s
+        time.sleep(0.5)
 
 
 def main():
@@ -233,20 +250,10 @@ def main():
             config["vpn_credentials"] = {"conf": open(a.vpn).read()}
         saved = api("PUT", "/api/config", config)
         assert "compose" in saved, saved
-        assert api("POST", "/api/install").get("ok")
-        seen, printed = 0, set()
-        while True:
-            s = api("GET", f"/api/install?since={seen}")
-            seen = s["log"][-1][0] if s["log"] else seen
-            for step in s["steps"]:
-                if step["status"] in ("done", "failed", "reboot") and step["id"] not in printed:
-                    printed.add(step["id"])
-                    print(f"{step['status']:7} {step['id']} {step.get('seconds', '')}s {step.get('note', '')}", flush=True)
-            if not s["running"]:
-                break
-            time.sleep(0.5)
-        print("fase:", s["phase"], s["error"] or "")
-        ok = s["phase"] == "done"
+        end = follow(api)
+        ok = end["phase"] == "done"
+        if not ok:
+            print("FALHOU: a instalação não terminou:", end["error"], file=sys.stderr)  # quem nos chama esconde o resto
     finally:
         if a.keep:
             print(f"no ar: painel http://127.0.0.1:{a.base_port} (pid {box.server.pid}), arquivos em {work}")

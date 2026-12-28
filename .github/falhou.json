@@ -1,0 +1,7 @@
+{
+  "problemMatcher": [
+    {"owner": "e2e", "severity": "error", "pattern": [{"regexp": "^\\s*FALHOU:?\\s+(.+)$", "message": 1}]},
+    {"owner": "unittest", "severity": "error", "pattern": [{"regexp": "^((?:FAIL|ERROR): .+)$", "message": 1}]},
+    {"owner": "python", "severity": "error", "pattern": [{"regexp": "^\\s*((?:\\w+\\.)*\\w*(?:Error|Exception|Expired)(?:: .+)?)$", "message": 1}]}
+  ]
+}

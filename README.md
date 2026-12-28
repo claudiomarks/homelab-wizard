@@ -1,5 +1,7 @@
 # Homelab Wizard
 
+[![Testes](https://github.com/claudiomarks/homelab-wizard/actions/workflows/testes.yml/badge.svg)](https://github.com/claudiomarks/homelab-wizard/actions/workflows/testes.yml)
+
 Uma página web que monta um media server completo em um Ubuntu Server recém-instalado. Ela pergunta onde ficam as mídias, quais serviços você quer, em que qualidade baixar, se você prefere dublado ou legendado e como proteger os downloads. Depois instala tudo, conecta os serviços entre si e vira um painel.
 
 ## Instalar
@@ -62,6 +64,7 @@ A configuração inclui:
   - *Em um Sonarr separado:* para quem quer ajustes próprios. Em cada pedido no Seerr, é preciso escolher o servidor em "Avançado", e o Bazarr não busca legendas para ele.
 - **Pastas:** downloads e bibliotecas ficam sob a mesma raiz, montada como `/data` em todos os containers. Por isso os arquivos entram na biblioteca por hardlink, sem ocupar espaço em dobro.
 - **Discos:** a ferramenta monta discos já formatados e os registra em `/etc/fstab`, com cópia de segurança do arquivo. Ela nunca formata nem apaga.
+- **Queda de energia:** quando o servidor liga, os serviços voltam sozinhos. Se o disco das mídias demorar, o Docker espera por ele até um minuto e meio, para que nenhum serviço encontre a biblioteca vazia.
 - **Atualizar:** o botão "Atualizar serviços" baixa as versões novas, para os serviços, faz um backup e só então atualiza. Se algo quebrar, "Voltar para este ponto" devolve as versões, os ajustes e as opções daquele momento. Ver [Backups](#backups).
 - **Stack:** os arquivos ficam em `/opt/stacks/media-server`. Se já existir uma stack ali que não foi criada por ela, a instalação para sem alterar nada.
 - **Repetição:** se uma etapa falhar, o botão "Tentar de novo" refaz as etapas sem perder o que já está pronto.
@@ -125,10 +128,13 @@ Variáveis aceitas pelo `install.sh`: `HOMELAB_WIZARD_PORT` (padrão 7575), `HOM
 
 Python com a biblioteca padrão e PyYAML, e JavaScript sem etapa de build. Os textos ficam em `homelab_wizard/web/i18n/pt-BR.json`.
 
+Cada mudança passa pelos testes em máquinas do GitHub. Eles se repetem toda segunda-feira, porque uma versão nova de um serviço pode quebrar a instalação sem nada mudar aqui. Para rodá-los no seu computador:
+
 ```bash
 python3 -m unittest discover -s tests            # rápido, sem Docker
 tests/e2e/install-in-container.sh 24.04          # install.sh em um Ubuntu com systemd
 tests/e2e/fake-vpn.sh up /tmp/wg.conf            # servidor WireGuard descartável
+python3 tests/e2e/vm.py 24.04 --vpn /tmp/wg.conf # do Ubuntu recém-instalado ao painel, em uma máquina virtual
 python3 tests/e2e/run.py --vpn /tmp/wg.conf --keep   # instalação real, em projeto Docker separado
 python3 tests/e2e/verify.py                      # confere cada serviço por dentro
 python3 tests/e2e/browser.py /tmp/telas          # percorre a página em um navegador e guarda as telas
@@ -140,6 +146,6 @@ python3 tests/e2e/password.py                    # troca a senha de todos os ser
 python3 tests/e2e/run.py --clean && tests/e2e/fake-vpn.sh down
 ```
 
-Os testes não cobrem a instalação do driver NVIDIA, a montagem de um disco físico, a conexão com provedores de VPN reais, o Watchtower em uso nem a chegada de um aviso a um celular de verdade.
+Os testes não cobrem a instalação do driver NVIDIA, discos físicos (só virtuais), a conexão com provedores de VPN reais, o Watchtower em uso nem a chegada de um aviso a um celular de verdade.
 
 A fonte Barlow é distribuída sob a [SIL Open Font License](homelab_wizard/web/fonts/OFL.txt).

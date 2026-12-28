@@ -19,6 +19,7 @@ tests/e2e/fake-vpn.sh up /caminho/wg.conf
 python3 tests/e2e/run.py --vpn /caminho/wg.conf --keep && python3 tests/e2e/verify.py
 python3 tests/e2e/run.py --clean && tests/e2e/fake-vpn.sh down
 tests/e2e/install-in-container.sh 24.04      # e 22.04, 26.04
+python3 tests/e2e/vm.py 24.04 --vpn /caminho/wg.conf   # do Ubuntu recém-instalado ao painel, com queda de energia; sem /dev/kvm, leva mais de meia hora
 python3 tests/e2e/browser.py /caminho/telas --vpn /caminho/wg.conf   # página inteira em um navegador
 python3 tests/e2e/update.py                  # ao mexer em atualização, backup ou volta; --part roda só um pedaço
 python3 tests/e2e/audio.py                   # ao mexer em perfis, regras de idioma ou preferências do Jellyfin; --tag develop testa a próxima versão dos apps
@@ -26,6 +27,8 @@ python3 tests/e2e/providers.py               # ao mexer em provedores ou credenc
 python3 tests/e2e/alerts.py --vpn /caminho/wg.conf   # ao mexer nos avisos; sem --vpn, só a parte do disco
 python3 tests/e2e/password.py                # ao mexer na senha ou no login de um serviço; com e sem --vpn podem rodar juntos
 ```
+
+O GitHub roda esses testes a cada envio para `main` e toda segunda-feira. O resultado aparece na aba Actions do repositório.
 
 ## Mapa
 
@@ -38,6 +41,7 @@ python3 tests/e2e/password.py                # ao mexer na senha ou no login de 
 - `server.py`: HTTP e rotas. `auth.py`: código, senha e sessões. `state.py`: estado em `/var/lib/homelab-wizard`.
 - `apps/`: configura cada app pela API dele.
 - `web/`: JavaScript sem build. `setup.js` são os passos, `run.js` a instalação e o painel, `rack.js` o desenho do servidor.
+- `.github/workflows/testes.yml`: os testes no GitHub. Script novo em `tests/e2e/` entra na lista de lá.
 
 ## Regras
 
@@ -99,7 +103,10 @@ python3 tests/e2e/password.py                # ao mexer na senha ou no login de 
 - O Watchtower usa escopo próprio para nunca atualizar containers de outras stacks.
 - O WireGuard roda no kernel: parar ou pausar o container de `fake-vpn.sh` não derruba o túnel. Use `ip link set wg0 down` dentro dele.
 - Dois gluetun com a mesma chave WireGuard derrubam um ao outro. Não rode duas stacks de teste com o mesmo `wg.conf`.
+- Um disco montado com `nofail` não segura ninguém. Se ele demorar, os serviços sobem antes e ficam com uma pasta vazia até reiniciar, mesmo que o disco apareça depois. Por isso `docker_waits_for()` faz o Docker esperar por ele. É `After`, e não `RequiresMountsFor`: sem o disco, o Docker precisa ligar assim mesmo.
+- Sem login no GitHub, só se veem as etapas e as anotações de uma execução. `.github/falhou.json` transforma em anotação cada linha que começa com `FALHOU`; os testes devem escrever as falhas assim.
+- `vm.py` usa portas e pastas padrão dentro da máquina virtual. O Docker de lá escolhe as mesmas redes que o de fora, e por isso `fake-vpn.sh` usa uma faixa própria.
 
 ## Sem cobertura de teste
 
-Instalação do driver NVIDIA com reinício, montagem de disco físico, aceleração Intel e AMD, conexão com provedores de VPN reais, Watchtower em uso, chegada de um aviso a um celular de verdade e ARM. Diga isso ao mudar essas partes.
+Instalação do driver NVIDIA com reinício, discos físicos (só virtuais, em `vm.py`), aceleração Intel e AMD, conexão com provedores de VPN reais, Watchtower em uso, chegada de um aviso a um celular de verdade e ARM. Diga isso ao mudar essas partes.
