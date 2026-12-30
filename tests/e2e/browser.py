@@ -42,13 +42,15 @@ def host():
             code = box.start()
             subprocess.run(["docker", "tag", OLD_SONARR, OLD_SONARR.split(":")[0] + ":latest"], check=True)
             env = {"CODE": code, "WORK": box.work, "PHONE": Ntfy.URL, "GPU": "1" if a.gpu else ""}
+            os.makedirs(f"{box.work}/ocupada/sonarr")
+            os.makedirs(f"{box.work}/antiga/jellyfin/data")
             if a.vpn:
                 shutil.copy(a.vpn, f"{box.work}/wg.conf")
             if a.axe:
                 shutil.copy(a.axe, f"{box.work}/axe.min.js")
             return subprocess.run(["docker", "run", "--rm", "--network", "host", "--ipc", "host", "--user",
                                    f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp", *sum((["-e", f"{k}={v}"] for k, v in env.items()), []),
-                                   "-v", f"{HERE}:/e2e:ro", "-v", f"{out}:/out", "-v", f"{box.work}:/work:ro",
+                                   "-v", f"{HERE}:/e2e:ro", "-v", f"{out}:/out", "-v", f"{box.work}:/work:ro", "-v", f"{box.work}/ocupada/sonarr:/config",
                                    IMAGE, "python3", "/e2e/browser.py"], timeout=1800).returncode
         finally:
             box.clean()
@@ -139,10 +141,18 @@ def flow(p):
     g.keyboard.press("Tab")
     g.get_by_text("será criada").wait_for()
     g.get_by_text("Pasta de configuração dos serviços").click()
+    g.get_by_label("Pasta de configuração", exact=True).fill(work + "/ocupada")  # o container deste navegador grava em uma pasta dela
+    p.refused("pasta de ajustes de outro programa recusada", "já guarda os ajustes dele em " + work)
+    p.shot("02-ajustes-de-outro")
+    g.get_by_label("Pasta de configuração", exact=True).fill(work + "/antiga")
+    g.keyboard.press("Tab")
+    g.get_by_text(work + "/antiga já tem ajustes de Jellyfin").wait_for()
+    p.shot("02-ajustes-antigos")
     g.get_by_label("Pasta de configuração", exact=True).fill(work + "/appdata")
     g.keyboard.press("Tab")
     p.shot("02-midias")
     p.check("avisos da pasta sem repetição", g.get_by_text(work + "/data será criada").count() == 1)
+    p.check("e sem o da outra pasta de ajustes", g.get_by_text("já tem ajustes").count() == 0)
     p.click("Continuar")
 
     p.title("Quais serviços")
@@ -259,7 +269,8 @@ def alerts(p):
     p.click("Enviar aviso de teste")
     section.get_by_text("Enviado.").wait_for()
     received = g.request.get(f"{os.environ['PHONE']}/{topic}/json?poll=1").text().splitlines()
-    p.check("o aviso de teste chega", [json.loads(line).get("title") for line in received] == ["Aviso de teste"], received)
+    titles = [json.loads(line).get("title") for line in received]  # se o disco deste computador estiver quase cheio, chega também esse aviso
+    p.check("o aviso de teste chega", titles.count("Aviso de teste") == 1, received)
     p.fits("avisos no celular")
     p.shot("20-avisos-celular")
     g.reload()
@@ -445,8 +456,12 @@ def missing_disk(p):
         len([s for s in now["services"] if s["state"] == "returning"]), 0), g.inner_text("main")[:400])
     for route in ("**/api/panel", "**/api/panel/disk"):
         g.unroute(route)
-    g.reload()
-    p.title("Seu media server")
+    g.route("**/api/panel", lambda r: r.fulfill(content_type="application/json", body='{"services": ['))  # a conexão caiu no meio da resposta
+    lost = g.get_by_text("O servidor não respondeu")
+    lost.wait_for()
+    g.unroute("**/api/panel")
+    lost.wait_for(state="detached")
+    p.check("uma resposta cortada vale como falta de conexão, e o painel se recupera", g.get_by_text("a mesma senha deste painel").count() == 1)
 
 
 def unfinished(p):

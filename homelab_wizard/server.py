@@ -83,7 +83,10 @@ class App:
         return system.browse(req.query.get("path", "/"))
 
     def storage(self, req):
-        return system.check_storage(req.body.get("data"), req.body.get("appdata"))
+        found = system.check_storage(req.body.get("data"), req.body.get("appdata"))
+        self.inst.refuse_if_settings_taken(found["appdata"]["path"])
+        found["appdata"]["services"] = self.inst.settings_found(found["appdata"]["path"])
+        return found
 
     def ports(self, req):
         draft = merge(self.store.config, {k: v for k, v in req.body.items() if k in ("ports", "services")})
@@ -98,7 +101,7 @@ class App:
         env = settings.read_vpn(req.body, draft) or self.store.secret("vpn_env")
         if not env:
             raise WizardError("vpn_missing")
-        return installer.test_vpn(env, self.opt.project)
+        return installer.test_vpn(env, self.inst.project)
 
     def save(self, req):
         self.inst.refuse_if_busy()

@@ -24,6 +24,8 @@ SERVICES = {
 
 GLUETUN_IMAGE = "qmcgaw/gluetun:latest"
 OPTIONAL = [name for name, s in SERVICES.items() if s.get("optional")]
+# Os que guardam ajustes, cada um em uma pasta com o nome dele dentro da pasta de configuração.
+WITH_SETTINGS = [name for name in SERVICES if name not in ("flaresolverr", "watchtower")]
 # "torrent" é a porta por onde os outros participantes chegam ao Deluge quando não há VPN.
 DEFAULT_PORTS = {**{name: s["host_port"] for name, s in SERVICES.items() if s["host_port"]}, "torrent": 6881}
 

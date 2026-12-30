@@ -17,6 +17,7 @@ import urllib.request
 from run import PASSWORD, ROOT, USER, Api, follow
 
 NAME = "hwtest-vm"
+STACK = "homelab-wizard"  # o nome padrão
 IMAGES = os.path.expanduser("~/.cache/homelab-wizard-e2e/ubuntu")
 PAGE, SSH = 28400, 28401
 KVM = os.path.exists("/dev/kvm")
@@ -204,9 +205,9 @@ def sees_media(vm):
 
 def verify(vm):
     """O verify.py de sempre, dentro da máquina e com as pastas padrão no lugar das de teste."""
-    work = "/root/.cache/homelab-wizard-e2e/media-server"
+    work = f"/root/.cache/homelab-wizard-e2e/{STACK}"
     code, out = vm.sh(f"sudo mkdir -p {work} && sudo ln -sfn /var/lib/homelab-wizard {work}/state && "
-                      f"sudo ln -sfn /opt/stacks/media-server {work}/stack && sudo python3 wizard/tests/e2e/verify.py media-server", timeout=300)
+                      f"sudo ln -sfn /opt/stacks/media-server {work}/stack && sudo python3 wizard/tests/e2e/verify.py {STACK}", timeout=300)
     print("       " + out.replace("\n", "\n       "))
     return code == 0
 

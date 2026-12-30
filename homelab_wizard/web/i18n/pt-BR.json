@@ -60,6 +60,7 @@
   "media.will_create": "{path} será criada em um disco com {size} livres.",
   "media.system_disk": "Esta pasta fica no disco do sistema. Se ele encher, o servidor inteiro para. Prefira outro disco, se houver.",
   "media.no_hardlinks": "O formato {fs} não permite hardlinks: cada download vai ocupar o dobro do espaço enquanto você compartilhar o torrent.",
+  "media.settings_found": "{path} já tem ajustes de {apps}, e os serviços novos passariam a usá-los. Se são de outra stack, escolha outra pasta em “Pasta de configuração dos serviços”: eles ficam como estão, e os novos começam do zero. Se são de uma instalação anterior desta ferramenta, informe na etapa Conta o mesmo usuário e a mesma senha.",
   "media.advanced": "Pasta de configuração dos serviços",
   "media.appdata": "Pasta de configuração",
   "media.appdata_hint": "Guarda bancos de dados e ajustes de cada serviço. Fica mais rápida em um SSD.",
@@ -445,7 +446,9 @@
   "error.backup_unknown": "Este backup não existe mais. Recarregue a página.",
   "error.backup_image_missing": "A versão antiga do {service} não está mais neste servidor, então não dá para voltar a ela.",
   "error.update_unhealthy": "Não voltaram a responder: {services}. Depois de uma atualização grande, um serviço pode levar vários minutos convertendo o banco de dados. Veja os registros dele no painel antes de decidir voltar à versão anterior.",
-  "error.stack_foreign": "Já existe uma stack em {path} que não foi criada por esta ferramenta. Nada nela foi alterado. Para continuar, mova essa pasta ou inicie a ferramenta com outro --stack-dir.",
+  "error.stack_foreign": "Já existe uma stack em {path} que não foi criada por esta ferramenta. Nada nela foi alterado. Para continuar, rode “docker compose down” nessa pasta e mova-a para outro lugar. Se ainda for usar essa stack, ligue-a lá com “docker compose up -d” antes de instalar. Para não mexer nela, inicie a ferramenta com outro --stack-dir.",
+  "error.project_taken": "Outra stack deste servidor ({place}) também se chama {name}, e o Docker trataria as duas como uma só. Nada foi alterado. Para dar outro nome a ela, rode “docker compose down” na pasta dela, ponha “name: outro-nome” no começo do compose.yaml, no lugar do nome que já houver, e rode “docker compose up -d”. Se ela usa volumes do Docker, os dados continuam nos volumes com o nome antigo.",
+  "error.appdata_taken": "O container {container}, que não é desta ferramenta, já guarda os ajustes dele em {path}. Os dois programas gravando ali estragariam os ajustes um do outro. Escolha outra pasta em “Pasta de configuração dos serviços”.",
   "error.config_incomplete": "Faltam respostas. Volte e complete os passos.",
   "error.install_running": "Já há outra operação em andamento. Espere ela terminar e tente de novo.",
   "error.interrupted": "A ferramenta reiniciou no meio da instalação.",
@@ -458,5 +461,5 @@
   "error.app_timeout": "{app} demorou demais para iniciar. Tente de novo; se continuar, veja os registros dele.",
   "error.alert_failed": "O aviso não foi enviado: {detail}. Confira se o servidor tem internet e tente de novo.",
   "error.alerts_off": "Os avisos estão desativados. Recarregue a página.",
-  "error.app_password": "{app} já tem outra senha, provavelmente de uma instalação anterior. Use a mesma senha ou apague a pasta de configuração dele."
+  "error.app_password": "{app} já tem outro usuário ou outra senha. Se são de uma instalação anterior, clique em “Mudar respostas” e escolha outra pasta de configuração, para começar do zero. Se você os mudou no próprio {app}, volte a usar nele os deste painel."
 }

@@ -26,6 +26,7 @@ python3 tests/e2e/audio.py                   # ao mexer em perfis, regras de idi
 python3 tests/e2e/providers.py               # ao mexer em provedores ou credenciais de VPN
 python3 tests/e2e/alerts.py --vpn /caminho/wg.conf   # ao mexer nos avisos ou em guard.py; sem --vpn, só a parte do disco cheio
 python3 tests/e2e/password.py                # ao mexer na senha ou no login de um serviço; com e sem --vpn podem rodar juntos
+python3 tests/e2e/neighbour.py               # ao mexer no nome da stack ou nos comandos que valem para ela inteira
 ```
 
 O GitHub roda esses testes a cada envio para `main` e toda segunda-feira. O resultado aparece na aba Actions do repositório.
@@ -48,7 +49,7 @@ O GitHub roda esses testes a cada envio para `main` e toda segunda-feira. O resu
 
 - **Dependências:** só a biblioteca padrão do Python e PyYAML; nada de pip, npm ou etapa de build. O código precisa rodar no Python 3.10 (Ubuntu 22.04).
 - **Discos:** nunca formatar, particionar ou apagar. O `fstab` só muda depois de um `mount` bem-sucedido e volta ao original se algo falhar.
-- **Stack dos outros:** nunca sobrescrever um compose sem a marca `# Gerado pelo homelab-wizard`. Não usar `container_name`, para não colidir com containers existentes.
+- **Stack dos outros:** nunca sobrescrever um compose sem a marca `# Gerado pelo homelab-wizard`. Não usar `container_name`, para não colidir com containers existentes. Toda operação nova que rode `up`, `down` ou `stop` na stack inteira chama antes `refuse_if_name_taken()`.
 - **Etapas repetíveis:** cada `step_*` roda de novo após uma falha ou ao mudar a configuração. Procure antes de criar.
 - **Atualizar só com backup:** o único caminho que troca a versão de um serviço é `update_pull` → `backup` → `start`. Nenhuma outra etapa pode baixar uma imagem que já existe.
 - **Parar os serviços:** antes, grave no estado o motivo: `job` em uma operação, `held` na falta de um disco. O Docker não religa sozinho o que foi parado; ao ligar, `resume()` termina, desfaz ou espera o disco.
@@ -66,6 +67,10 @@ O GitHub roda esses testes a cada envio para `main` e toda segunda-feira. O resu
 ## O que não é óbvio
 
 - Com VPN, Deluge, Prowlarr e FlareSolverr usam `network_mode: service:gluetun`. Os outros containers os acham em `gluetun:<porta>`, e as portas são publicadas pelo gluetun.
+- Para o Compose, uma stack é só um nome: `up --remove-orphans` em uma pasta apaga os containers de outra pasta com o mesmo nome. Quem diz de que pasta é um container é a etiqueta `working_dir`; ver `strangers()`.
+- O nome da nossa stack sai do `name:` do arquivo instalado, se ele for nosso, e `--project` só vale para uma instalação nova. Use sempre `Installer.project`: até a 0.8.1 o padrão era `media-server`, e com outro nome os containers de quem já instalou ficariam para trás.
+- `refuse_if_settings_taken()` só confere a pasta de configuração antes da primeira instalação. Depois ela não muda mais, e a pessoa pode ter outros programas que mexem nela de propósito.
+- `applied` só existe depois que a primeira instalação termina. Até lá, a pessoa pode mudar qualquer resposta, inclusive a conta e a pasta de configuração, e a pasta já pode ter ajustes nossos; ver `settings_found()`.
 - Ligar ou desligar a VPN, ou trocar portas entre serviços, muda o dono de uma porta. O Docker recusa a troca a quente; por isso existe `release_ports()`.
 - `quality` é a qualidade dos filmes e `series_quality`, a das séries e dos animes; `quality_of()` diz qual vale em cada app. Até a 0.5.0 só existia `quality`, para tudo.
 - Cada par de qualidade e áudio tem um perfil próprio no Sonarr e no Radarr (`profile_name()`). Não edite um perfil existente ao mudar a escolha: os títulos presos a ele seriam baixados de novo. A única exceção é o perfil sem nota nenhuma, criado antes da 0.5.0: ele ganha a regra de recusa, e só ela.

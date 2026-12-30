@@ -18,8 +18,8 @@ import urllib.request
 from . import backup, compose, settings, system
 from .apps import arr, bazarr, deluge, jellyfin, seerr
 from .auth import check_secret, hash_secret
-from .catalog import (GLUETUN_IMAGE, SERVICES, TORRENT_DIRS, behind_vpn, enabled_services, internal_host,
-                      libraries, profile_name, quality_of)
+from .catalog import (GLUETUN_IMAGE, SERVICES, TORRENT_DIRS, WITH_SETTINGS, behind_vpn, enabled_services,
+                      internal_host, libraries, profile_name, quality_of)
 from .errors import WizardError
 from .guard import Guard
 from .state import complete, write_private
@@ -32,6 +32,7 @@ CHECK_SECONDS = 180
 PULL_WAITS = (3, 10, 30)
 # O Jellyfin otimiza o banco de dados ao desligar; matá-lo no meio estragaria a cópia limpa.
 STOP = ["--timeout", "120"]
+PROJECT = "com.docker.compose.project"  # onde o Compose anota, em cada container, o nome da stack dele
 # Serviços com senha própria. O Deluge vem antes dos que entram nele; o Seerr usa a do Jellyfin.
 WITH_PASSWORD = ("deluge", "sonarr", "sonarr_anime", "radarr", "lidarr", "prowlarr", "bazarr", "jellyfin")
 APT_ENV = {**os.environ, "DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "a"}
@@ -116,9 +117,15 @@ class Installer:
                 detail = detail.replace(secret, "********")
             raise WizardError("command_failed", 500, command=" ".join(cmd[:3]), detail=detail)
 
+    @property
+    def project(self):
+        """O nome da stack no Docker. Até a 0.8.1 o padrão era outro, e trocá-lo largaria os containers que já existem."""
+        ours = self.store.applied or compose.is_ours(self.opt.stack_dir)  # a pasta pode ter a stack de outra pessoa
+        return ours and compose.project_name(self.opt.stack_dir) or self.opt.project
+
     def compose_cmd(self, *args):
         d = self.opt.stack_dir
-        return ["docker", "compose", "--progress", "plain", "-p", self.opt.project, "--project-directory", d,
+        return ["docker", "compose", "--progress", "plain", "-p", self.project, "--project-directory", d,
                 "-f", os.path.join(d, "compose.yaml"), *args]
 
     def compose(self, *args, timeout=60):
@@ -138,7 +145,7 @@ class Installer:
             self.stream(self.compose_cmd("down", "--remove-orphans"), timeout=180)
 
     def build(self, config):
-        return compose.build(config, self.opt.project, self.store.secret("vpn_env") or {},
+        return compose.build(config, self.project, self.store.secret("vpn_env") or {},
                              self.store.secret("api_keys"))
 
     @property
@@ -174,13 +181,55 @@ class Installer:
                 system.run(["docker", "tag", i["id"], i["ref"]])
 
     def backup_tag(self, service, backup_id):
-        return f"{BACKUP_IMAGES}/{self.opt.project}-{service}:{backup_id}"
+        return f"{BACKUP_IMAGES}/{self.project}-{service}:{backup_id}"
 
     def containers(self):
         out = self.compose("ps", "-a", "--format", "json").stdout.strip()
         if out.startswith("["):
             return json.loads(out)
         return [json.loads(line) for line in out.splitlines() if line.strip()]
+
+    # O que é de outros programas deste servidor.
+
+    def strangers(self):
+        """Os containers que não são desta stack: (nome, stack dele, pasta da stack dele, pastas em que ele grava)."""
+        name, here = self.project, os.path.realpath(self.opt.stack_dir)
+        ids = system.run(["docker", "ps", "-aq"]).stdout.split()
+        # Sem `check`: se um deles acabou de ser removido, a resposta ainda traz os outros.
+        found = system.run(["docker", "container", "inspect", *ids], check=False).stdout if ids else ""
+        for c in json.loads(found or "[]"):
+            labels = c["Config"]["Labels"] or {}
+            stack, folder = labels.get(PROJECT), labels.get(PROJECT + ".working_dir")
+            if stack != name or not folder or os.path.realpath(folder) != here:
+                yield c["Name"].lstrip("/"), stack, folder, [m["Source"] for m in c["Mounts"] if m["Type"] == "bind" and m["RW"]]
+
+    def refuse_if_name_taken(self):
+        """Para o Compose, duas stacks com o mesmo nome são uma só: `up` e `down` removeriam os containers da outra."""
+        name = self.project
+        for container, stack, folder, _ in self.strangers():
+            if stack == name:
+                raise WizardError("project_taken", 409, name=name, place=folder or container)
+
+    def refuse_if_settings_taken(self, appdata):
+        """Dois programas no mesmo banco de dados estragariam os ajustes um do outro."""
+        if self.store.applied:  # a pasta não muda mais, e a pessoa pode ter programas que mexem nela de propósito
+            return
+        ours = tuple(os.path.join(os.path.realpath(appdata), name, "") for name in [*WITH_SETTINGS, "gluetun"])
+        for container, _, _, folders in self.strangers():
+            for path in folders:
+                if os.path.join(os.path.realpath(path), "").startswith(ours):
+                    raise WizardError("appdata_taken", 409, container=container, path=path)
+
+    def settings_found(self, appdata):
+        """Os serviços que já têm ajustes ali, de outra stack ou de uma instalação anterior. Instalar passaria a usá-los."""
+        if self.store.phase != "setup" and compose.settings_folder(self.opt.stack_dir) == appdata:  # são dos nossos
+            return []
+        found = []
+        for name in WITH_SETTINGS:
+            with contextlib.suppress(OSError):
+                if os.listdir(os.path.join(appdata, name)):
+                    found.append(name)
+        return found
 
     # ------------------------------------------------------------ execução
 
@@ -207,6 +256,7 @@ class Installer:
 
     def start_update(self, config):
         self.guard.require(config)
+        self.refuse_if_name_taken()
         with self.lock:
             self.refuse_if_busy()
             if self.old_passwords:  # o backup guardaria serviços com senhas diferentes
@@ -221,6 +271,7 @@ class Installer:
         for use in self.guard.missing(config):  # a pessoa pode ter trocado de disco depois porque aquele quebrou
             config["paths"][use] = self.store.applied["paths"][use]
         self.guard.require(config)
+        self.refuse_if_name_taken()
         with self.lock:
             self.refuse_if_busy()
             self.restoring = found
@@ -410,12 +461,14 @@ class Installer:
         system.run(["docker", "info"], timeout=20)
         if not compose.is_ours(self.opt.stack_dir):
             raise WizardError("stack_foreign", path=self.opt.stack_dir)
+        self.refuse_if_name_taken()
         problems = settings.check_ports(config, self.opt.port, self.held_ports(),
                                         torrent=not config["vpn"]["enabled"])
         if problems:
             name = next(iter(problems))
             raise WizardError(problems[name], service=name, port=config["ports"][name])
         system.check_storage(**config["paths"])
+        self.refuse_if_settings_taken(config["paths"]["appdata"])
         if config["vpn"]["enabled"] and not os.path.exists("/dev/net/tun"):
             system.run(["modprobe", "tun"])
 
@@ -456,8 +509,7 @@ class Installer:
     def _make_folders(self, config):
         """Cria as pastas que faltam. Devolve as que os serviços precisam poder gravar."""
         appdata = config["paths"]["appdata"]
-        used = self.data_dirs(config) + [os.path.join(appdata, n) for n in enabled_services(config)
-                                         if n not in ("flaresolverr", "watchtower")]
+        used = self.data_dirs(config) + [os.path.join(appdata, n) for n in enabled_services(config) if n in WITH_SETTINGS]
         tunnel = [os.path.join(appdata, "gluetun")] if config["vpn"]["enabled"] else []  # roda como root: não importa de quem é
         for path in system.make_dirs([appdata, *used, *tunnel], config["puid"], config["pgid"]):
             self.log("+ " + path)
@@ -523,7 +575,7 @@ class Installer:
 
     def forget_images(self, backup_id):
         listed = system.run(["docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}",
-                             "--filter", f"reference={BACKUP_IMAGES}/{self.opt.project}-*:{backup_id}"], check=False)
+                             "--filter", f"reference={BACKUP_IMAGES}/{self.project}-*:{backup_id}"], check=False)
         for tag in listed.stdout.split():
             system.run(["docker", "rmi", tag], check=False, timeout=120)
 

@@ -45,12 +45,10 @@ export async function api(method, path, body) {
   } catch {
     throw new ApiError({ error: "offline" });
   }
-  const data = await response.json().catch(() => ({ error: "unexpected", params: { detail: response.status } }));
-  if (!response.ok) {
-    if (data.error === "login_required") location.reload();
-    throw new ApiError(data);
-  }
-  return data;
+  const data = await response.json().catch(() => null); // a conexão pode cair no meio da resposta
+  if (response.ok && data) return data;
+  if (data?.error === "login_required") location.reload();
+  throw new ApiError(data || { error: response.ok ? "offline" : "unexpected", params: { detail: response.status } });
 }
 
 export const serviceName = (id) => t(`service.${id}`);

@@ -1,6 +1,8 @@
 """Gera compose.yaml e .env a partir da configuração."""
 
+import contextlib
 import os
+import re
 
 import yaml
 
@@ -147,8 +149,22 @@ def is_ours(directory):
         return not os.path.exists(os.path.join(directory, ".env"))
     if existing != [os.path.join(directory, "compose.yaml")]:
         return False
-    with open(existing[0]) as f:
+    with open(existing[0], errors="replace") as f:
         return f.readline().startswith(MARK)
+
+
+def project_name(directory):
+    """O nome da stack que está nesta pasta, ou None. É só por ele que o Compose sabe quais containers são dela."""
+    with contextlib.suppress(OSError), open(os.path.join(directory, "compose.yaml"), errors="replace") as f:
+        found = re.search(r"""^name: *['"]?([a-z0-9][a-z0-9_-]*)['"]?(?: .*)?$""", f.read(), re.M)
+        return found and found[1]
+
+
+def settings_folder(directory):
+    """A pasta de configuração da stack que esta ferramenta pôs nesta pasta, ou None."""
+    with contextlib.suppress(OSError), open(os.path.join(directory, ".env"), errors="replace") as f:
+        found = re.search("^APPDATA_DIR='(.*)'$", f.read(), re.M)
+        return found and found[1]
 
 
 def write(directory, compose, env):

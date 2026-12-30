@@ -679,7 +679,8 @@ class InstallerTest(Case):
             c = config(paths={"data": d, "appdata": d})
             store.set_phase("done", applied=c)
             with mock.patch.object(inst, "stream", side_effect=WizardError("command_failed", command="docker")), \
-                    mock.patch.object(inst, "running_images", return_value={}), mock.patch.object(installer, "PULL_WAITS", ()):
+                    mock.patch.object(inst, "running_images", return_value={}), mock.patch.object(installer, "PULL_WAITS", ()), \
+                    mock.patch.object(inst, "strangers", list):
                 inst.start_update(c)
                 inst.thread.join(5)
             self.assertEqual((store.phase, inst.error["error"]), ("done", "command_failed"))
@@ -875,6 +876,17 @@ class UpdateTest(Case):
             self.assertEqual(self.wait(inst), "backup_no_space")
         self.assertEqual(self.local["sonarr:latest"], "velha")
 
+    def test_another_stack_with_the_same_name(self):
+        inst = self.make()
+        inst.start_update(self.store.applied)
+        self.assertIsNone(self.wait(inst))
+        saved, = backup.listing(inst.backups)
+        self.commands.clear()
+        thread, inst.strangers = inst.thread, lambda: [("vizinho", "p", "/outra", [])]
+        self.fails("project_taken", inst.start_update, self.store.applied)
+        self.fails("project_taken", inst.start_restore, saved["id"])
+        self.assertEqual((self.commands, inst.thread), ([], thread))
+
     def test_power_loss(self):
         images = {"sonarr": {"ref": "sonarr:latest", "id": "velha", "digest": None}}
         for saved, expected in ((False, "velha"), (True, "nova")):
@@ -942,6 +954,122 @@ class UpdateTest(Case):
         with mock.patch.object(installer, "image_id", lambda ref: "x"), mock.patch.object(inst, "stream") as stream:
             inst.step_pull(self.store.applied)
             stream.assert_not_called()
+
+
+class NeighboursTest(Case):
+    """O que mais roda no servidor, e que a ferramenta não pode tocar."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = os.path.realpath(tmp.name)
+        self.stack, self.appdata = self.tmp + "/stack", self.tmp + "/appdata"
+        os.symlink(self.tmp, self.tmp + "/atalho")
+        self.store = Store(self.tmp + "/state")
+        self.config = config(paths={"data": self.tmp + "/data", "appdata": self.appdata})
+        self.inst = installer.Installer(self.store, types.SimpleNamespace(stack_dir=self.stack, project="nova", port=7575))
+        self.containers, self.commands = [], []
+        for p in (mock.patch.object(system, "run", self.docker), mock.patch.object(settings, "check_ports", return_value={}),
+                  mock.patch.object(system, "check_storage")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def docker(self, cmd, check=True, **kw):
+        self.commands.append(cmd)
+        out = ""
+        if cmd[:2] == ["docker", "ps"]:
+            out = "".join(c["Id"] + "\n" for c in self.containers if c["on"] or "a" in cmd[2])
+        elif cmd[:3] == ["docker", "container", "inspect"]:
+            found = [c for c in self.containers if c["Id"] in cmd[3:] and c["Id"] != "saiu"]
+            if check and len(found) < len(cmd[3:]):
+                raise WizardError("command_failed")
+            out = json.dumps(found)
+        return types.SimpleNamespace(stdout=out)
+
+    def container(self, name="vizinho", stack=None, folder=None, path=None, kind="bind", write=True, on=True):
+        labels = {k: v for k, v in ((installer.PROJECT, stack), (installer.PROJECT + ".working_dir", folder)) if v}
+        return {"Id": name, "Name": "/" + name, "on": on, "Config": {"Labels": labels or None},
+                "Mounts": [{"Type": kind, "Source": path, "RW": write}] if path else []}
+
+    def refusal(self, call, *args):
+        """O erro, se houver. O texto dele precisa usar exatamente o que ele informa."""
+        try:
+            call(*args)
+        except WizardError as e:
+            text = json.loads((pathlib.Path(server.WEB) / "i18n/pt-BR.json").read_text())["error." + e.code]
+            self.assertEqual(set(re.findall(r"{(\w+)}", text)), set(e.params))
+            return e.as_dict()
+
+    def test_an_installed_stack_keeps_its_name(self):
+        """Com outro nome, o Compose não reconheceria os containers que já existem."""
+        self.assertEqual(self.inst.build(self.config)[0]["name"], "nova")
+        for name in ("media-server", "2026", "no"):  # o YAML põe os dois últimos entre aspas
+            compose.write(self.stack, *compose.build(self.config, name, {}, self.store.secret("api_keys")))
+            cmd = self.inst.compose_cmd("up")
+            self.assertEqual((cmd[cmd.index("-p") + 1], self.inst.build(self.config)[0]["name"]), (name, name))
+            self.assertIn(f"/{name}-sonarr:", self.inst.backup_tag("sonarr", "1"))
+            self.inst.forget_images("1")
+            self.assertIn(f"/{name}-*:1", self.commands[-1][-1])
+        file = pathlib.Path(self.stack, "compose.yaml")
+        for text, name in (("name: antiga  # comentário\n", "antiga"), ("name: antiga\nservices: {", "antiga"), ("services: {}\n", "nova"),
+                           ("name:\nservices: {}\n", "nova"), ("x:\n  name: outra\n", "nova"), ("", "nova")):
+            file.write_text(compose.MARK + "\n" + text)
+            self.assertEqual(self.inst.project, name, text)
+        file.write_bytes(b"# configura\xe7\xe3o\nname: antiga\n")  # de outra pessoa, em uma codificação antiga
+        self.assertEqual(self.inst.project, "nova")
+        self.containers = [self.container(stack="antiga", folder=self.stack, path=self.appdata + "/sonarr")]
+        self.assertEqual(self.refusal(self.inst.refuse_if_settings_taken, self.appdata)["error"], "appdata_taken")
+        self.store.set_phase("done", applied=self.config)  # nossa, com o começo do arquivo apagado à mão
+        self.assertEqual(self.inst.project, "antiga")
+
+    def test_another_stack_with_the_same_name(self):
+        ours = self.container("nosso", "nova", self.stack)
+        for other, place in ((self.container(), None), (self.container(stack="outra", folder=self.stack), None),
+                             (self.container(stack="nova", folder=self.tmp + "/atalho/stack"), None),
+                             (self.container(stack="nova", folder="/outra"), "/outra"),
+                             (self.container(stack="nova", folder="/outra", on=False), "/outra"), (self.container(stack="nova"), "vizinho")):
+            for self.containers in ([other], [ours, other], [ours, self.container("saiu"), other]):
+                self.commands.clear()
+                refused = {"error": "project_taken", "params": {"name": "nova", "place": place}} if place else None
+                self.assertEqual(self.refusal(self.inst.step_check, self.config), refused, other)
+                self.assertEqual({c[1] for c in self.commands}, {"info", "ps", "container"})  # só perguntas
+
+    def test_settings_of_another_program(self):
+        for path, taken in (("/sonarr", True), ("/jellyfin/config", True), ("/gluetun/", True), ("/../atalho/appdata/radarr", True),
+                            ("", False), ("/..", False), ("/sonarr-antigo", False), ("/homepage", False), ("/watchtower", False)):
+            path = self.appdata + path
+            self.containers = [self.container(path=path)]
+            refused = {"error": "appdata_taken", "params": {"container": "vizinho", "path": path}} if taken else None
+            for appdata in (self.appdata, self.tmp + "/atalho/appdata"):
+                self.config["paths"]["appdata"] = appdata
+                self.assertEqual(self.refusal(self.inst.step_check, self.config), refused, path)
+        used = self.appdata + "/sonarr"
+        for harmless in (self.container(path=used, write=False), self.container(path=used, kind="volume"),
+                         self.container(stack="nova", folder=self.stack, path=used)):
+            self.containers = [harmless]
+            self.assertIsNone(self.refusal(self.inst.step_check, self.config), harmless)
+        self.containers = [self.container(stack="media-server", folder=self.stack, path=used)]  # sobrou de quando a pasta era de outra stack
+        self.assertEqual(self.refusal(self.inst.step_check, self.config)["error"], "appdata_taken")
+        self.store.set_phase("done", applied=self.config)  # a pasta não pode mais mudar
+        self.assertIsNone(self.refusal(self.inst.step_check, self.config))
+
+    def test_settings_left_behind(self):
+        """Outra stack, já desligada, deixou os ajustes dela na pasta que a pessoa escolheu."""
+        self.assertEqual(self.inst.settings_found(self.appdata), [])
+        for name in ("sonarr", "seerr", "homepage", "watchtower"):
+            os.makedirs(f"{self.appdata}/{name}/dentro")
+        os.mkdir(f"{self.appdata}/radarr")  # vazia, como as que uma tentativa anterior cria
+        pathlib.Path(self.appdata, "bazarr").touch()
+        self.assertEqual(self.inst.settings_found(self.appdata), ["sonarr", "seerr"])
+        self.store.set_phase("failed")  # parou antes de criar os nossos
+        self.assertEqual(self.inst.settings_found(self.appdata), ["sonarr", "seerr"])
+        compose.write(self.stack, *self.inst.build(self.config))
+        self.assertEqual(self.inst.settings_found(self.appdata), [])  # agora são os nossos
+        self.assertEqual(self.inst.settings_found(self.tmp + "/atalho/appdata"), ["sonarr", "seerr"])
+        self.store.set_phase("setup")  # a pessoa apagou o estado da ferramenta: a conta nova precisa ser igual à de antes
+        self.assertEqual(self.inst.settings_found(self.appdata), ["sonarr", "seerr"])
+        self.store.set_phase("done", applied=self.config)
+        self.assertEqual(self.inst.settings_found(self.appdata), [])
 
 
 class FakeServices:
@@ -1031,7 +1159,7 @@ class MissingDiskTest(Case):
                   mock.patch.object(system, "device_id", lambda device: self.plugged), mock.patch.object(system, "SYSTEM_DIRS", []),
                   mock.patch.object(installer.Installer, "containers", lambda inst: [
                       {"ID": n, "Service": n, "State": s, "Health": ""} for n, s in self.up.items()]),
-                  mock.patch.object(installer.Installer, "compose", self.compose)):
+                  mock.patch.object(installer.Installer, "compose", self.compose), mock.patch.object(installer.Installer, "strangers", list)):
             p.start()
             self.addCleanup(p.stop)
         launch = mock.patch.object(installer.Installer, "_launch")  # nenhuma operação começa de verdade
@@ -1333,7 +1461,7 @@ class PasswordTest(Case):
         for p in (mock.patch.object(Client, "request", lambda *a, **kw: self.world.request(*a, **kw)),
                   mock.patch.object(bazarr, "read_key", return_value="k"),
                   mock.patch.object(deluge.time, "sleep", self.sleep), mock.patch.object(system, "run", self.sync),
-                  mock.patch.object(system, "mounts", lambda path: []),
+                  mock.patch.object(system, "mounts", lambda path: []), mock.patch.object(installer.Installer, "strangers", list),
                   mock.patch.object(installer, "answers", lambda port: ports[port] not in self.silent)):
             p.start()
             self.addCleanup(p.stop)
@@ -1744,6 +1872,19 @@ class HttpTest(Case):
         with mock.patch.object(alerts, "send") as send:
             self.assertEqual(call("/api/panel/alerts/test", {}), {"ok": True})
         send.assert_called_once_with(topics[3], "test")
+
+    def test_settings_of_another_program(self):
+        cookie = self.call("POST", "/api/login", {"code": self.code})[0].getheader("Set-Cookie").split(";")[0]
+        appdata = self.tmp.name + "/a/appdata"
+        body = {"data": self.tmp.name + "/a/data", "appdata": appdata}
+        with mock.patch.object(system, "SYSTEM_DIRS", []), mock.patch.object(self.app.inst, "strangers") as strangers:
+            strangers.return_value = [("vizinho", None, None, [appdata + "/homepage"])]
+            os.makedirs(appdata + "/radarr/dentro")
+            found = self.call("POST", "/api/storage", body, Cookie=cookie)[1]["appdata"]
+            self.assertEqual((found["path"], found["services"]), (appdata, ["radarr"]))
+            strangers.return_value = [("vizinho", None, None, [appdata + "/sonarr"])]
+            r, answer = self.call("POST", "/api/storage", body, Cookie=cookie)
+            self.assertEqual((r.status, answer["error"], answer["params"]["container"]), (409, "appdata_taken", "vizinho"))
 
     def test_missing_disk_on_the_panel(self):
         cookie = self.call("POST", "/api/login", {"code": self.code})[0].getheader("Set-Cookie").split(";")[0]

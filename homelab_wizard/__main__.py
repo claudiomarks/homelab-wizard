@@ -19,7 +19,7 @@ def main():
     p.add_argument("--port", type=int, default=7575)
     p.add_argument("--state-dir", default="/var/lib/homelab-wizard")
     p.add_argument("--stack-dir", default="/opt/stacks/media-server")
-    p.add_argument("--project", default="media-server", help="nome do projeto no Docker Compose")
+    p.add_argument("--project", default="homelab-wizard", help="nome da stack no Docker; uma já instalada mantém o dela")
     p.add_argument("--uid", type=int, help="usuário dono das mídias")
     p.add_argument("--gid", type=int)
     opt = p.parse_args()

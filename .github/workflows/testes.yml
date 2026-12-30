@@ -83,6 +83,8 @@ jobs:
             teste: password.py --vpn wg.conf
           - nome: Troca de senha, sem VPN
             teste: password.py
+          - nome: Outra stack no servidor
+            teste: neighbour.py
           - nome: Atualizar e voltar
             teste: update.py --vpn wg.conf
           # O Docker guarda as imagens de outro jeito a partir da versão 29, que é a desta máquina.

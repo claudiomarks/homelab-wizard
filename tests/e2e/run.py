@@ -122,14 +122,17 @@ class Sandbox:
         self.stop()
         self.stop_kept()
         subprocess.run(["docker", "compose", "-p", self.project, "down", "-v", "--remove-orphans"], capture_output=True)
-        # Marcas que os backups põem nas imagens; o `rmi` só apaga a imagem se ninguém mais a usa.
+        before = {}
+        if os.path.exists(self.snapshot):
+            with open(self.snapshot) as f:
+                before = json.load(f)
+        # Primeiro, as imagens de outras stacks: a marca de um backup pode ser o único nome que restou em uma delas.
+        restore_tags({name: old for name, old in before.items() if old})
         tags = subprocess.run(["docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}", "--filter",
                                f"reference={BACKUP_IMAGES}/{self.project}-*"], capture_output=True, text=True).stdout
         for tag in tags.split():
-            subprocess.run(["docker", "rmi", tag], capture_output=True)
-        if os.path.exists(self.snapshot):
-            with open(self.snapshot) as f:
-                restore_tags(json.load(f))
+            subprocess.run(["docker", "rmi", tag], capture_output=True)  # só apaga a imagem se ninguém mais a usa
+        restore_tags({name: old for name, old in before.items() if not old})
         # O gluetun grava como root; um container descartável apaga só esta pasta de teste.
         if os.path.isdir(self.work):
             subprocess.run(["docker", "run", "--rm", "-v", f"{self.work}:/w", "alpine:3.22", "sh", "-c",
@@ -171,14 +174,15 @@ class Sandbox:
         self.serve()
         return code
 
-    def serve(self, env=None):
+    def serve(self, env=None, project=None):
+        """`project` é o nome que uma instalação nova teria; a que já existe mantém o dela."""
         with socket.socket() as probe:
             if probe.connect_ex(("127.0.0.1", self.port)) == 0:
                 raise SystemExit(f"FALHOU: a porta {self.port} já está em uso; o teste falaria com outro programa")
         start = ["-c", f"from homelab_wizard import __main__, alerts\n{self.setup}\n__main__.main()"] if self.setup else ["-m", "homelab_wizard"]
         self.server = subprocess.Popen(
-            [sys.executable, *start, "serve", "--state-dir", f"{self.work}/state", "--stack-dir", f"{self.work}/stack", "--project", self.project, "--port",
-             str(self.port), "--host", "127.0.0.1", "--uid", str(os.getuid()), "--gid", str(os.getgid())],
+            [sys.executable, *start, "serve", "--state-dir", f"{self.work}/state", "--stack-dir", f"{self.work}/stack", "--project", project or self.project,
+             "--port", str(self.port), "--host", "127.0.0.1", "--uid", str(os.getuid()), "--gid", str(os.getgid())],
             cwd=ROOT, env=env, start_new_session=True, stdout=subprocess.DEVNULL,
             stderr=open(f"{self.work}/server.log", "a"))
         with open(self.pidfile, "w") as f:

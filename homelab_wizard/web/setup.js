@@ -132,6 +132,8 @@ export function setup(root, system, { onInstall, onCancel }) {
         facts.append(note(d.free > 20e9 ? "good" : "", t(d.exists ? "media.exists" : "media.will_create", { path: d.path, size: size(d.free) })));
         if (d.system_disk) facts.append(note("", t("media.system_disk")));
         if (!d.hardlinks) facts.append(note("", t("media.no_hardlinks", { fs: d.fstype })));
+        const old = storage.appdata;
+        if (old.services.length) facts.append(note("", t("media.settings_found", { path: old.path, apps: old.services.map(serviceName).join(", ") })));
       } catch (e) {
         if (mine !== latest) return;
         storage = null;
