@@ -57,6 +57,17 @@ def check_account(username, password):
         raise WizardError("password_invalid")
 
 
+def earlier_accounts(store, username, password):
+    """As contas que uma tentativa anterior já pode ter dado ao Deluge e ao Jellyfin: sem elas, eles não aceitam a nova."""
+    if store.phase == "setup":  # nenhum serviço existe ainda
+        return {}
+
+    def others(key, last, now):
+        return [x for x in [last, *(store.secret(key) or [])] if x and x != now] or None
+    return {"old_passwords": others("old_passwords", store.secret("app_password"), password),
+            "old_usernames": others("old_usernames", store.config["username"], username)}
+
+
 def apply(store, body):
     """Recebe a configuração completa da página, valida e grava. Segredos vão à parte."""
     old = store.config
@@ -96,8 +107,8 @@ def apply(store, body):
 
     if env:
         store.set_secret("vpn_env", env)
-    if password:
-        store.set_secret("app_password", password)
+    if password:  # mudar o usuário também exige a senha
+        store.set_secrets(app_password=password, **earlier_accounts(store, username, password))
     store.set_config(new)
     return new
 

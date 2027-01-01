@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Troca da senha pelo painel, com os serviços de verdade. Uso: password.py [--vpn arquivo.conf de fake-vpn.sh]
+"""A conta que muda durante a instalação e a troca da senha pelo painel, com os serviços de verdade.
 
 A cada passo, confere em que serviços cada senha entra: a troca vale para todos ou para nenhum, e a que
 para no meio (queda de energia, serviço que cai) termina depois. Com e sem VPN podem rodar ao mesmo tempo.
+Uso: password.py [--vpn arquivo.conf de fake-vpn.sh]
 """
 import argparse
+import http.client
 import json
 import os
 import sqlite3
@@ -12,16 +14,29 @@ import subprocess
 import sys
 import time
 
-from run import PASSWORD, USER, Api, Sandbox
+from run import PASSWORD, USER, Api, Sandbox, follow
 
 from homelab_wizard.apps import jellyfin
 from homelab_wizard.apps.deluge import Deluge
 from homelab_wizard.apps.http import Client
+from homelab_wizard.catalog import DEFAULT_PORTS
 from homelab_wizard.errors import WizardError
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ARRS = ("sonarr", "sonarr_anime", "radarr", "lidarr")
 ALL = {"painel", "deluge", *ARRS, "prowlarr", "bazarr", "jellyfin", "seerr"}
+# A energia cai logo depois desta etapa da instalação.
+AFTER_STEP = """
+import os
+from homelab_wizard.installer import Installer
+do = Installer._do
+def interrupted(self, config, name):
+    note = do(self, config, name)
+    if name == "{step}":
+        os._exit(9)
+    return note
+Installer._do = interrupted
+"""
 # Na vez do Radarr, faz `{action}` se o teste tiver criado o arquivo. O Deluge e os dois Sonarr já terão a senha nova.
 AT_RADARR = """
 import os, subprocess, threading
@@ -72,8 +87,8 @@ class Stack:
     def page(self, name, prefix=""):
         return Client(name, self.ports[name], prefix)
 
-    def opens(self, name, password):
-        both = {"username": USER, "password": password}
+    def opens(self, name, password, user=USER):
+        both = {"username": user, "password": password}
         if name == "painel":
             return bool(Api(self.box.port)("POST", "/api/login", both).get("ok"))
         if name == "deluge":
@@ -84,7 +99,7 @@ class Stack:
             elif name == "seerr":
                 self.page(name, "/api/v1").post("/auth/jellyfin", both)
             elif name == "jellyfin":
-                self.jellyfin("celular", password)
+                self.jellyfin("celular", password, user)
             else:
                 page = self.page(name)
                 page.post("/login", form=both)
@@ -95,8 +110,8 @@ class Stack:
             raise
         return True
 
-    def opened_by(self, password, among=ALL):
-        return {n for n in among if self.opens(n, password)}
+    def opened_by(self, password, among=ALL, user=USER):
+        return {n for n in among if self.opens(n, password, user)}
 
     def deluge_password(self, name):
         """A que o app usa no Deluge. O teste de conexão não serve: ele reaproveita a sessão aberta com a antiga."""
@@ -107,9 +122,9 @@ class Stack:
             db.close()
         return json.loads(saved)["password"]
 
-    def jellyfin(self, device, password):
+    def jellyfin(self, device, password, user=USER):
         client = Client("jellyfin", self.ports["jellyfin"], headers={"Authorization": jellyfin.CLIENT.replace("homelab-wizard", device)})
-        session = client.post("/Users/AuthenticateByName", {"Username": USER, "Pw": password})
+        session = client.post("/Users/AuthenticateByName", {"Username": user, "Pw": password})
         client.headers["Authorization"] += f', Token="{session["AccessToken"]}"'
         client.user = session["User"]["Id"]
         return client
@@ -145,6 +160,42 @@ def changed_everywhere(s, old, new):
     links = {n: s.deluge_password(n) == new for n in ARRS}
     check("os quatro apps usam a nova no Deluge", all(links.values()), links)
     check("nada pendente", not s.pending())
+
+
+def first_install(box, vpn):
+    """A energia cai duas vezes, e a conta muda a cada volta: quem já estava pronto tem a de antes, e vale a última."""
+    print("== a conta muda durante a primeira instalação", flush=True)
+    code, work = box.start(), box.work
+    answers = {"ports": {n: box.port + 1 + i for i, n in enumerate(DEFAULT_PORTS)}, "services": {"sonarr_anime": True},
+               "paths": {"data": f"{work}/data", "appdata": f"{work}/appdata"}, "vpn": {"enabled": bool(vpn), "mode": "file"}}
+    if vpn:
+        with open(vpn) as f:
+            answers["vpn_credentials"] = {"conf": f.read()}
+    earlier = {"deluge": ("primeira", "a primeira senha"), "seerr": ("segunda", "a segunda 'senha' $2")}
+    for step, (user, password) in {**earlier, "nenhuma": (USER, PASSWORD)}.items():
+        box.stop()
+        box.setup = AFTER_STEP.format(step=step)
+        box.serve()
+        api = Api(box.port)
+        assert api("POST", "/api/login", {"code": code})["ok"]
+        saved = api("PUT", "/api/config", {**answers, "username": user, "password": password})
+        assert "compose" in saved, saved
+        try:
+            end = follow(api)
+        except (OSError, http.client.HTTPException):
+            continue  # a energia caiu
+        if step in earlier or end["error"]:
+            raise SystemExit(f"FALHOU: com a conta {user}, a instalação terminou em {end['phase']}: {end['error']}")
+    s = Stack(box)
+    s.serve(PASSWORD)
+    changed_everywhere(s, earlier["seerr"][1], PASSWORD)
+    services = ALL - {"painel"}  # ele só guarda a conta no fim
+    found = [(user, s.opened_by(p, services, user)) for user, _ in earlier.values() for _, p in earlier.values()]
+    found += [(user, s.opened_by(PASSWORD, services - {"deluge"}, user)) for user, _ in earlier.values()]  # o Deluge não pede o usuário
+    check("nem as contas de antes", not any(opened for _, opened in found), found)
+    names = [u["Name"] for u in s.jellyfin("navegador", PASSWORD).get("/Users")]
+    check("o Jellyfin tem uma conta só", names == [USER], names)
+    return s
 
 
 def nothing_changes(s):
@@ -255,11 +306,7 @@ def main():
     box = Sandbox("hwpassvpn", 28500) if a.vpn else Sandbox("hwpass", 28600)
     words = [PASSWORD, "outra \"nova\" #2 é\\ñ", "100% <b>&amp; +=;", "a quarta senha", "a quinta senha", "a sexta senha"]
     try:
-        subprocess.run([sys.executable, f"{HERE}/run.py", "--keep", "--project", box.project, "--base-port", str(box.port),
-                        *(["--vpn", a.vpn] if a.vpn else [])], check=True, stdout=subprocess.DEVNULL)
-        box.stop_kept()
-        s = Stack(box)
-        s.serve(PASSWORD)
+        s = first_install(box, a.vpn)
         nothing_changes(s)
         everything_changes(s, *words[:2])
         power_loss_after(s, *words[1:3])

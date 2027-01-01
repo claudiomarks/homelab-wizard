@@ -220,6 +220,7 @@ class App:
         return {"ok": True}
 
     def finish_password(self, req):
+        self._applied()
         self.inst.finish_password()
         return {"ok": True}
 

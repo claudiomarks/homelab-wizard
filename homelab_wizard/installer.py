@@ -279,8 +279,13 @@ class Installer:
 
     @property
     def old_passwords(self):
-        """Senhas que algum serviço ainda pode ter: só existem enquanto uma troca não termina."""
+        """Senhas que algum serviço ainda pode ter: só existem enquanto uma troca ou a primeira instalação não termina."""
         return self.store.secret("old_passwords") or []
+
+    @property
+    def old_usernames(self):
+        """O mesmo para o usuário, que só muda antes de a primeira instalação terminar."""
+        return self.store.secret("old_usernames") or []
 
     def start_password(self, config, current, new):
         """Troca a senha deste painel e a de todos os serviços. Só começa se cada um puder receber a nova."""
@@ -413,15 +418,15 @@ class Installer:
                     step["note"] = note
                 step["status"] = "done"
                 step["seconds"] = round(time.monotonic() - started)
-            if self.old_passwords:
-                # Sem as novas gravadas no disco, uma queda de energia traria as antigas de volta.
+            if self.old_passwords or self.old_usernames:
+                # Sem a conta nova gravada no disco, uma queda de energia traria a antiga de volta.
                 system.run(["sync", "-f", config["paths"]["appdata"]], timeout=300, check=False)
             if self.kind == "install":
                 # Com tudo configurado, só o hash da senha e as chaves de API precisam ficar.
                 password, hashed = self.store.secret("app_password"), self.store.secret("password_hash")
                 if not check_secret(password, hashed):  # com a mesma senha, o hash continua igual ao dos backups
                     hashed = hash_secret(password)
-                self.store.set_secrets(password_hash=hashed, app_password=None, old_passwords=None)
+                self.store.set_secrets(password_hash=hashed, app_password=None, old_passwords=None, old_usernames=None)
                 self.store.set_setup_code(None)
                 self.store.set_phase("done", applied=config, gpu_rebooted=False)
             elif self.kind == "password":
@@ -716,7 +721,8 @@ class Installer:
         before = self.store.applied and complete(self.store.applied)["audio"]
         jellyfin.configure(config["ports"]["jellyfin"], config["username"], self.store.secret("app_password"),
                            config["language"], libraries(config), config["gpu"], device,
-                           config["audio"] if config["audio"] != before else None, old=self.old_passwords)
+                           config["audio"] if config["audio"] != before else None,
+                           old=self.old_passwords, old_usernames=self.old_usernames)
 
     def step_seerr(self, config):
         keys = self.store.secret("api_keys")

@@ -407,7 +407,7 @@ class JellyfinTest(Case):
 
             def post(client, path, body=None, **kw):
                 posted.append(path)
-                return {"AccessToken": "x"}
+                return {"AccessToken": "x", "User": {"Name": "dono"}}
             with mock.patch.multiple(jellyfin.Client, get=get, post=post), mock.patch("time.sleep"):
                 jellyfin.configure(1, "dono", "senha", "pt-BR", {}, "none", None)
             self.assertEqual(any(p.startswith("/Startup/") for p in posted), not done)
@@ -1086,6 +1086,7 @@ class FakeServices:
                         for n in ("sonarr", "radarr", "lidarr")} | {"prowlarr": []}
         self.host = {n: {"id": 1, "authenticationMethod": "external", "username": "ana"} for n in self.clients}
         self.tv = True  # a TV está conectada ao Jellyfin
+        self.user = "ana"  # None: a configuração inicial do Jellyfin ainda não foi feita
         self.refusal = 401  # como o Jellyfin recusa um login
         self.broken = None
 
@@ -1108,13 +1109,19 @@ class FakeServices:
         return {"result": result}
 
     def jellyfin(self, app, method, path, body, form):
+        if path == "/Startup/User" and body:
+            self.user, self.password[app] = body["Name"], body["Password"]
         if path in ("/Users/AuthenticateByName", "/Users/Password"):
-            if (body.get("Pw") or body.get("CurrentPw")) != self.password[app]:
+            if (body.get("Pw") or body.get("CurrentPw")) != self.password[app] or body.get("Username", self.user).lower() != self.user.lower():
                 raise WizardError("app_rejected", 502, app=app, http=self.refusal)
             if "NewPw" in body:
                 self.password[app], self.tv = body["NewPw"], False
-        return {"/System/Info/Public": {"StartupWizardCompleted": True}, "/Library/VirtualFolders": [],
-                "/System/Configuration/encoding": {}}.get(path, {"AccessToken": "x", "User": {"Id": "7"}})
+        if path == "/Users":
+            assert body["Name"].lower() != self.user.lower() and body["Policy"], body  # o de verdade recusa o mesmo nome
+            self.user = body["Name"]
+        return {"/System/Info/Public": {"StartupWizardCompleted": bool(self.user)}, "/Library/VirtualFolders": [],
+                "/System/Configuration/encoding": {}}.get(path, {"AccessToken": "x", "User": {
+                    "Id": "7", "Name": self.user, "Configuration": {}, "Policy": {"IsAdministrator": True}}})
 
     def bazarr(self, app, method, path, body, form):
         if form:
@@ -1444,7 +1451,7 @@ class MountsTest(Case):
         self.assertEqual(system.device_id("nas:/filmes"), 0)
 
 
-class PasswordTest(Case):
+class PasswordCase(Case):
     OLD, NEW = "senha de antes", "senha 'nova' $ç"
 
     def setUp(self):
@@ -1452,7 +1459,9 @@ class PasswordTest(Case):
         self.addCleanup(tmp.cleanup)
         self.opt = types.SimpleNamespace(stack_dir=tmp.name + "/stack", project="p", port=7575)
         self.store = Store(tmp.name + "/state")
-        self.config = config(paths={"data": tmp.name, "appdata": tmp.name})
+        self.config = config(paths={"data": tmp.name + "/data", "appdata": tmp.name + "/appdata"})
+        for folder in self.config["paths"].values():
+            os.mkdir(folder)
         self.store.set_phase("done", applied=self.config, config=self.config)
         self.store.set_secret("password_hash", hash_secret(self.OLD))
         self.silent, self.world = set(), FakeServices(self.OLD)
@@ -1467,16 +1476,18 @@ class PasswordTest(Case):
             self.addCleanup(p.stop)
         self.inst = installer.Installer(self.store, self.opt)
 
-    def change(self, current, new):
-        self.inst.start_password(self.config, current, new)
-        return self.wait()
-
     def wait(self):
         self.inst.thread.join(10)
         return self.inst.error and self.inst.error["error"]
 
     def opens(self, password):
         return check_secret(password, self.store.secret("password_hash"))
+
+
+class PasswordTest(PasswordCase):
+    def change(self, current, new):
+        self.inst.start_password(self.config, current, new)
+        return self.wait()
 
     def everywhere(self, password):
         self.assertEqual(set(self.world.password.values()), {password})
@@ -1592,6 +1603,80 @@ class PasswordTest(Case):
         self.assertIsNone(self.change(self.OLD, self.NEW))
         self.assertEqual((self.store.phase, self.store.secret("app_password")), ("failed", self.NEW))
         self.assertFalse(self.inst.old_passwords)
+
+
+class FirstAccountTest(PasswordCase):
+    """Até a primeira instalação terminar, a conta pode mudar, e alguns serviços já podem ter a de antes."""
+
+    def setUp(self):
+        super().setUp()
+        self.store.set_phase("setup", applied=None, config=merge(DEFAULT_CONFIG, {}))
+        self.store.set_secret("password_hash", None)
+        self.world.password.update(deluge=deluge.DEFAULT_PASSWORD, jellyfin="")
+        self.world.user = None
+        p = mock.patch.multiple(system, check_storage=mock.Mock(), SYSTEM_DIRS=[])
+        p.start()
+        self.addCleanup(p.stop)
+
+    def answer(self, username=None, password=None):
+        settings.apply(self.store, {"paths": self.config["paths"], "username": username, "password": password})
+
+    def install(self, stop=None):
+        """Só o Deluge e o Jellyfin são configurados de fato. `stop`: a etapa que falha."""
+        names = [n for n in dir(self.inst) if n.startswith("step_") and n not in ("step_deluge", "step_jellyfin")]
+        others = {n: mock.Mock(return_value=None) for n in names}
+        if stop:
+            others["step_" + stop] = mock.Mock(side_effect=WizardError("app_timeout", app=stop))
+        with mock.patch.multiple(self.inst, **others):
+            self.inst.start()
+            return self.wait()
+
+    def remembered(self):
+        return self.store.secret("old_usernames"), self.store.secret("old_passwords")
+
+    def test_the_last_one_counts(self):
+        self.answer("ana", "digitada errado")
+        self.answer("ana", "a primeira senha")
+        self.assertEqual(self.remembered(), (None, None))  # nenhum serviço existe ainda
+        self.assertEqual(self.install(stop="arr"), "app_timeout")
+        self.assertEqual((self.world.password["deluge"], self.world.user), ("a primeira senha", None))
+        self.answer("ana", "a segunda senha")
+        self.assertEqual(self.install(stop="seerr"), "app_timeout")
+        self.assertEqual((self.world.password["deluge"], self.world.password["jellyfin"], self.world.user), ("a segunda senha",) * 2 + ("ana",))
+        self.sync.assert_not_called()
+        self.answer("bia", "a terceira senha")
+        self.assertEqual(self.remembered(), (["ana"], ["a segunda senha", "a primeira senha"]))
+        self.inst = installer.Installer(self.store, self.opt)  # o servidor pode ter reiniciado
+        self.inst.log("a primeira senha, a segunda senha")
+        self.assertEqual(self.inst.snapshot()["log"][0][1], "********, ********")
+        self.assertIsNone(self.install())
+        self.sync.assert_called_once_with(["sync", "-f", self.config["paths"]["appdata"]], timeout=300, check=False)
+        self.assertEqual((self.world.password["deluge"], self.world.password["jellyfin"], self.world.user), ("a terceira senha",) * 2 + ("bia",))
+        self.assertTrue(self.opens("a terceira senha"))
+        self.assertEqual(json.loads(pathlib.Path(self.store.dir, "secrets.json").read_text()).keys(), {"api_keys", "password_hash"})
+        self.answer("bia", "a terceira senha")  # mudar a configuração depois não traz nenhuma de volta
+        self.assertEqual(self.remembered(), (None, None))
+
+    def test_only_the_name_changes(self):
+        self.answer("ana", "a primeira senha")
+        self.install(stop="seerr")
+        self.answer("Ana", "a primeira senha")  # o Jellyfin não diferencia, e recusaria a troca
+        self.assertEqual((self.install(stop="seerr"), self.world.user), ("app_timeout", "ana"))
+        self.answer("bia", "a primeira senha")
+        self.assertIsNone(self.install())
+        self.assertEqual((self.world.user, self.world.password["jellyfin"]), ("bia", "a primeira senha"))
+        self.sync.assert_called_once()
+
+    def test_going_back_to_an_earlier_one(self):
+        self.answer("ana", "a primeira senha")
+        self.install(stop="arr")
+        self.answer("bia", "a segunda senha")
+        self.answer("ana", "a primeira senha")
+        self.assertEqual(self.remembered(), (["bia"], ["a segunda senha"]))
+        self.answer()  # a senha em branco mantém a que já foi dada
+        self.assertEqual((self.remembered(), self.store.secret("app_password")), ((["bia"], ["a segunda senha"]), "a primeira senha"))
+        self.assertIsNone(self.install())
+        self.assertEqual((self.world.password["deluge"], self.world.user), ("a primeira senha", "ana"))
 
 
 class AlertsTest(Case):
@@ -1941,6 +2026,9 @@ class HttpTest(Case):
         self.assertEqual([inside(c) for c in (mine, tablet, by_code)], [True, False, False])
         with mock.patch.object(self.app.inst, "finish_password") as finish:
             self.assertEqual(self.call("POST", "/api/panel/password/finish", {}, Cookie=mine)[1], {"ok": True})
+            self.store.set("applied", None)  # a primeira instalação é que termina a dela
+            self.assertEqual(self.call("POST", "/api/panel/password/finish", {}, Cookie=mine)[1]["error"], "not_installed")
+            self.store.set("applied", config())
         finish.assert_called_once_with()
 
         now = self.store.secret("password_hash")

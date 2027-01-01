@@ -156,7 +156,7 @@ python3 tests/e2e/update.py                      # atualiza versões antigas rea
 python3 tests/e2e/audio.py                       # o que "dublado" e "legendado" baixariam, com um site de busca falso
 python3 tests/e2e/providers.py                   # o gluetun aceita o que geramos para cada provedor?
 python3 tests/e2e/alerts.py --vpn /tmp/wg.conf   # derruba a VPN, enche um disco, some com as pastas e confere os avisos
-python3 tests/e2e/password.py                    # troca a senha de todos os serviços, com quedas no meio
+python3 tests/e2e/password.py                    # muda a conta durante a instalação e troca a senha, com quedas no meio
 python3 tests/e2e/run.py --clean && tests/e2e/fake-vpn.sh down
 ```
 

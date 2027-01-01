@@ -1,3 +1,4 @@
+import itertools
 import urllib.parse
 
 from .. import __version__
@@ -39,9 +40,9 @@ def wait_ready(api):
     return info["StartupWizardCompleted"]
 
 
-def _sign_in(api, username, passwords):
-    """Entra com a primeira senha que o Jellyfin aceitar; devolve a sessão e a senha."""
-    for password in passwords:
+def _sign_in(api, usernames, passwords):
+    """Entra com a primeira conta que o Jellyfin aceitar; devolve a sessão e a senha."""
+    for username, password in itertools.product(usernames, passwords):
         try:
             session = api.post("/Users/AuthenticateByName", {"Username": username, "Pw": password})
         except WizardError as e:
@@ -58,19 +59,25 @@ def _replace(api, session, current, new):
         api.post(f"/Users/Password?userId={session['User']['Id']}", {"CurrentPw": current, "NewPw": new})
 
 
+def _rename(api, user, username):
+    # Para ele, maiúsculas não contam em um nome: entra de qualquer jeito, e recusa uma troca só delas.
+    if user["Name"].lower() != username.lower():
+        api.post(f"/Users?userId={user['Id']}", {**user, "Name": username})
+
+
 def password_change(port, username, known, new):
     """Confere que uma das senhas abre o Jellyfin e devolve a função que a troca."""
     api = Client("jellyfin", port, headers={"Authorization": CLIENT})
     wait_ready(api)
-    session, current = _sign_in(api, username, known)
+    session, current = _sign_in(api, [username], known)
     return lambda: _replace(api, session, current, new)
 
 
-def configure(port, username, password, language, folders, gpu, device, audio=None, old=()):
+def configure(port, username, password, language, folders, gpu, device, audio=None, old=(), old_usernames=()):
     """`folders`: {serviço: caminho no container} das bibliotecas a criar.
 
     `audio`: None mantém as preferências de áudio e legenda que a pessoa já tem no Jellyfin.
-    `old`: senhas que ele ainda pode ter, se uma troca parou no meio.
+    `old` e `old_usernames`: a conta que ele ainda pode ter, se uma troca ou a primeira instalação parou no meio.
     """
     api = Client("jellyfin", port, headers={"Authorization": CLIENT})
     if not wait_ready(api):
@@ -81,8 +88,9 @@ def configure(port, username, password, language, folders, gpu, device, audio=No
         api.post("/Startup/User", {"Name": username, "Password": password})
         api.post("/Startup/RemoteAccess", {"EnableRemoteAccess": True})
         api.post("/Startup/Complete")
-    session, current = _sign_in(api, username, [password, *old])
+    session, current = _sign_in(api, [username, *old_usernames], [password, *old])
     _replace(api, session, current, password)
+    _rename(api, session["User"], username)
 
     if audio:
         spoken = LANGUAGES[language]
