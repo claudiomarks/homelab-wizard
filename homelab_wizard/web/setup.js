@@ -17,7 +17,7 @@ export function setup(root, system, { onInstall, onCancel }) {
   const editing = system.applied;
   const saved = !editing && JSON.parse(sessionStorage.getItem(DRAFT) || "null");
   const config = { ...structuredClone(system.config), ...saved }; // o rascunho pode ser de antes de uma opção existir
-  if (!editing && !saved) {
+  if (!saved && !config.username) { // ninguém respondeu nada ainda: são só sugestões
     if (config.timezone === "Etc/UTC") config.timezone = system.timezone;
     config.gpu = system.gpus.find((g) => g.ready || g.vendor === "nvidia")?.vendor || "none";
   }

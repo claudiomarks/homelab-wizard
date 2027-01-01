@@ -19,6 +19,20 @@ PLAYWRIGHT = "1.56.0"
 PORT = 28200
 OLD_SONARR = "lscr.io/linuxserver/sonarr:4.0.15"
 PASSWORD, NEW_PASSWORD = "uma senha 'dificil' $9", "outra \"nova\" #2 é\\ñ"
+# A primeira instalação para uma vez, com o Deluge já pronto. A placa é de mentira: a página a sugere em qualquer servidor.
+STOPS_ONCE = """
+from homelab_wizard import system
+from homelab_wizard.errors import WizardError
+from homelab_wizard.installer import Installer
+do, stopped = Installer._do, []
+def stop_once(self, config, name):
+    if name == "sonarr" and not stopped:
+        stopped.append(name)
+        raise WizardError("app_timeout", 502, app=name)
+    return do(self, config, name)
+Installer._do = stop_once
+system.gpus = lambda: [dict(vendor="nvidia", name="NVIDIA", driver=True, ready=True)]
+"""
 
 
 def host():
@@ -35,7 +49,7 @@ def host():
                    input=f"FROM mcr.microsoft.com/playwright/python:v{PLAYWRIGHT}-noble\n"
                          f"RUN pip install -q --break-system-packages playwright=={PLAYWRIGHT}\n")
     box = Sandbox("hwui", PORT)
-    box.setup = Ntfy.SETUP
+    box.setup = Ntfy.SETUP + STOPS_ONCE
     with Ntfy():
         try:
             pull(OLD_SONARR)
@@ -109,10 +123,15 @@ class Page:
     def fits(self, name):
         self.check(f"{name}: sem rolagem lateral", not self.g.evaluate("document.documentElement.scrollWidth > innerWidth"))
 
+    def summary(self):
+        """As respostas, como a revisão as mostra."""
+        self.title("Tudo certo")
+        return " ".join(self.g.locator("dl.summary").inner_text().split())
+
     def installed(self, where):
         """Espera a instalação acabar em `where`; uma falha dela encerra o teste com a mensagem da tela."""
         started = time.time()
-        while time.time() - started < 900:  # a primeira vez baixa tudo
+        while time.time() - started < 900:
             if self.g.get_by_role("heading", level=1, name=where).count():
                 return self.check(f"instalado em {time.time() - started:.0f}s", True)
             if self.g.get_by_role("heading", level=1, name=re.compile("parou")).count():
@@ -215,15 +234,29 @@ def flow(p):
     p.click("Continuar")
 
     p.title("Crie sua conta")
-    g.get_by_label("Usuário").fill("teste")
+    g.get_by_label("Usuário").fill("engano")
     g.get_by_label("Senha").fill("curta")
     p.refused("senha curta recusada", "10 caracteres")
+    g.get_by_label("Senha").fill("uma senha por engano")
+    p.click("Continuar")
+    first = p.summary()
+    p.check("revisão mostra qualidade e áudio", "dos filmes 4K (2160p) Qualidade das séries Full HD (1080p) Áudio e legenda Dublado" in first, first)
+    p.shot("06-revisao")
+    p.click("Instalar")
+    p.title("A instalação parou", 900)  # a primeira vez baixa tudo
+    p.check("parou no Sonarr, com o Deluge pronto", g.locator("li.failed").inner_text().startswith("Configurar Sonarr"), g.inner_text("main")[:900])
+    p.shot("07-parou")
+
+    p.click("Mudar respostas")
+    for title in ("Vamos montar", "Onde ficam", "Quais serviços", "Como proteger", "Qual qualidade"):
+        p.title(title)
+        p.click("Continuar")
+    p.title("Crie sua conta")
+    g.get_by_label("Usuário").fill("teste")
     g.get_by_label("Senha").fill(PASSWORD)
     p.click("Continuar")
-    p.title("Tudo certo")
-    summary = " ".join(g.locator("dl.summary").inner_text().split())
-    p.check("revisão mostra qualidade e áudio", "dos filmes 4K (2160p) Qualidade das séries Full HD (1080p) Áudio e legenda Dublado" in summary, summary)
-    p.shot("06-revisao")
+    again = p.summary()
+    p.check("só muda o que a pessoa trocou", again == first.replace("engano", "teste"), (first, again))
     p.click("Instalar")
     p.title("Montando")
     time.sleep(6)
