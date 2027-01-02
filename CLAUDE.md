@@ -21,7 +21,7 @@ python3 tests/e2e/run.py --clean && tests/e2e/fake-vpn.sh down
 tests/e2e/install-in-container.sh 24.04      # e 22.04, 26.04
 python3 tests/e2e/vm.py 24.04 --vpn /caminho/wg.conf   # do Ubuntu recém-instalado ao painel, com queda de energia e disco arrancado; sem /dev/kvm, leva cerca de uma hora
 python3 tests/e2e/browser.py /caminho/telas --vpn /caminho/wg.conf   # página inteira em um navegador
-python3 tests/e2e/update.py                  # ao mexer em atualização, backup ou volta; --part roda só um pedaço
+python3 tests/e2e/update.py                  # ao mexer em atualização, backup, volta ou no aviso da placa NVIDIA; --part roda só um pedaço
 python3 tests/e2e/audio.py                   # ao mexer em perfis, regras de idioma ou preferências do Jellyfin; --tag develop testa a próxima versão dos apps
 python3 tests/e2e/providers.py               # ao mexer em provedores ou credenciais de VPN
 python3 tests/e2e/alerts.py --vpn /caminho/wg.conf   # ao mexer nos avisos ou em guard.py; sem --vpn, só a parte do disco cheio
@@ -37,7 +37,7 @@ O GitHub roda esses testes a cada envio para `main` e toda segunda-feira. O resu
 - `homelab_wizard/catalog.py`: serviços, imagens, portas, qualidades e provedores de VPN. Comece por aqui para adicionar um serviço.
 - `compose.py`: gera `compose.yaml` e `.env`. `installer.py`: etapas da instalação. `settings.py`: valida o que vem da página.
 - `backup.py`: cópia e volta dos ajustes. As etapas que param e religam os serviços ficam em `installer.py`.
-- `guard.py`: a falta de um disco. Uma thread confere as pastas a cada 10 segundos, para os serviços que precisam da que sumiu, monta o disco quando ele volta e os religa. É ela também que, ao ligar, continua o que ficou pela metade.
+- `guard.py`: a falta de um disco. Uma thread confere as pastas a cada 10 segundos, para os serviços que precisam da que sumiu, monta o disco quando ele volta e os religa. É ela também que, ao ligar, continua o que ficou pela metade. O mesmo arquivo diz quando o Jellyfin não ligaria por causa da placa NVIDIA.
 - `alerts.py`: avisos no celular. Uma thread confere a VPN e os discos a cada minuto.
 - `system.py`: discos, pastas, portas e GPU. `vpn.py`: lê o `.conf` do WireGuard.
 - `server.py`: HTTP e rotas. `auth.py`: código, senha e sessões. `state.py`: estado em `/var/lib/homelab-wizard`.
@@ -54,6 +54,7 @@ O GitHub roda esses testes a cada envio para `main` e toda segunda-feira. O resu
 - **Atualizar só com backup:** o único caminho que troca a versão de um serviço é `update_pull` → `backup` → `start`. Nenhuma outra etapa pode baixar uma imagem que já existe.
 - **Parar os serviços:** antes, grave no estado o motivo: `job` em uma operação, `held` na falta de um disco. O Docker não religa sozinho o que foi parado; ao ligar, `resume()` termina, desfaz ou espera o disco.
 - **Ligar os serviços:** todo caminho novo que os liga chama antes `guard.require()`. Com um disco faltando, eles veriam uma pasta vazia.
+- **Parar o Jellyfin:** todo caminho novo que o para ou recria chama antes `guard.require_card()`. Com o driver da NVIDIA esperando um reinício, ele não ligaria de novo.
 - **Segredos:** ficam em `secrets.json` e `.env` (0600), nunca no `compose.yaml`, nos registros ou na resposta da API. Valor sensível novo entra em `Installer._sensitive()`.
 - **Avisos no celular:** passam por um serviço de terceiros, e quem souber o tópico os lê. Nunca inclua títulos, endereços, IPs ou nomes.
 - **Disco cheio:** o painel precisa ligar e aceitar o login sem conseguir gravar nada, porque é ali que a pessoa vai olhar. Um teste confere.
@@ -117,6 +118,9 @@ O GitHub roda esses testes a cada envio para `main` e toda segunda-feira. O resu
 - Se um programa do servidor estiver com a pasta aberta, como um compartilhamento, o systemd não consegue desmontar o disco que saiu e continua a listá-lo como montado. Na volta, ele ganha outro nome em `/dev`, e a montagem antiga impede a nova. Por isso `mounts()` confere se o dispositivo ainda existe, e `guard.py` solta a montagem morta. Só vale para um dispositivo que já esteve em `/dev`: dentro de um container LXC, os discos do servidor nunca aparecem lá.
 - Um container que estava ligado quando o disco saiu só enxerga o disco de volta depois de reiniciar.
 - Para religar, `resume()` usa `docker start`. O `up` poderia trocar uma versão sem backup, e o `compose start` desiste de todos se o gluetun não estiver saudável.
+- O Ubuntu atualiza o driver da NVIDIA sozinho, com o servidor ligado. O módulo antigo segue em uso até reiniciar: os containers já ligados continuam, mas nenhum outro consegue abrir a placa. `nvidia_outdated()` compara as duas versões. Se o servidor já reiniciou e elas ainda diferem, a causa é outra, e pedir mais um reinício não resolveria.
+- Quando um serviço não liga, o `up` do Compose interrompe os outros, e quais ficam desligados muda a cada vez. Por isso `_up()` tenta de novo um por vez, a começar pelo gluetun, de quem outros dependem.
+- O Docker não tenta ligar de novo um container que falhou ao ligar, mesmo com `restart: unless-stopped`. O motivo fica em `State.Error`, que continua vazio quando foi a pessoa que o parou; é assim que `_card_is_back()` sabe se deve ligar o Jellyfin.
 - Sem `create_host_path: False`, o Docker cria no disco do sistema, como root, a pasta que falta. Por isso toda pasta entra no compose por `_folder()` e é criada antes por `_make_folders()`; um teste confere. Instalações anteriores à 0.9.0 só ganham essa opção quando a configuração é reaplicada; até lá, quem as protege é só `guard.py`.
 - `_up()` já grava as pastas novas em `applied`, antes de a instalação terminar: se uma etapa seguinte falhar, são elas que os containers usam.
 - Depois de uma queda durante uma gravação, o `ntfs3` recusa o disco até alguém rodar `ntfsfix -d`. Em ext4, o systemd confere o disco uma vez por conexão e repara sozinho o que é seguro; quando não basta, o motivo fica no registro de `systemd-fsck@…`, e não no da montagem.
@@ -125,4 +129,4 @@ O GitHub roda esses testes a cada envio para `main` e toda segunda-feira. O resu
 
 ## Sem cobertura de teste
 
-Instalação do driver NVIDIA com reinício, discos físicos (só virtuais, em `vm.py`), pastas da rede, aceleração Intel e AMD, conexão com provedores de VPN reais, Watchtower em uso, chegada de um aviso a um celular de verdade e ARM. Diga isso ao mudar essas partes.
+Driver da NVIDIA em uma placa de verdade, da instalação ao reinício (em `update.py`, a placa é de mentira), discos físicos (só virtuais, em `vm.py`), pastas da rede, aceleração Intel e AMD, conexão com provedores de VPN reais, Watchtower em uso, chegada de um aviso a um celular de verdade e ARM. Diga isso ao mudar essas partes.

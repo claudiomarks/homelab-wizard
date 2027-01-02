@@ -65,6 +65,7 @@ A configuração inclui:
 - **Pastas:** downloads e bibliotecas ficam sob a mesma raiz, montada como `/data` em todos os containers. Por isso os arquivos entram na biblioteca por hardlink, sem ocupar espaço em dobro.
 - **Discos:** a ferramenta monta discos já formatados e os registra em `/etc/fstab`, com cópia de segurança do arquivo. Ela nunca formata nem apaga. Se você for formatar um disco para o servidor, prefira ext4: um NTFS pode precisar de reparo depois de uma queda de energia.
 - **Queda de energia:** quando o servidor liga, os serviços voltam sozinhos. Se o disco das mídias demorar, o Docker espera por ele até um minuto e meio, para que nenhum serviço encontre a biblioteca vazia. Se ele não aparecer, ver [Quando um disco some](#quando-um-disco-some).
+- **Placa NVIDIA:** o Ubuntu atualiza o driver sozinho, e o novo só entra em uso quando o servidor reinicia. Até lá, o Jellyfin continua funcionando, mas não ligaria de novo se parasse. O painel avisa e mostra um botão para reiniciar o servidor. Enquanto isso não acontece, ele não atualiza os serviços nem volta a um backup, porque os dois param o Jellyfin.
 - **Atualizar:** o botão "Atualizar serviços" baixa as versões novas, para os serviços, faz um backup e só então atualiza. Se algo quebrar, "Voltar para este ponto" devolve as versões, os ajustes e as opções daquele momento. Ver [Backups](#backups).
 - **Stack:** os arquivos ficam em `/opt/stacks/media-server`. No Docker, ela se chama `homelab-wizard`, ou `media-server` para quem instalou antes da versão 0.9.0.
 - **Outras stacks:** se uma delas já usar essa pasta ou esse nome, ou se outro container já guardar os ajustes dele na pasta de configuração que você escolheu, a ferramenta para antes de alterar qualquer coisa e diz o que fazer. Se a pasta de configuração tiver ajustes de uma instalação antiga, a página avisa, e você decide se quer aproveitá-los.
@@ -152,7 +153,7 @@ python3 tests/e2e/vm.py 24.04 --vpn /tmp/wg.conf # do Ubuntu recém-instalado ao
 python3 tests/e2e/run.py --vpn /tmp/wg.conf --keep   # instalação real, em projeto Docker separado
 python3 tests/e2e/verify.py                      # confere cada serviço por dentro
 python3 tests/e2e/browser.py /tmp/telas          # percorre a página em um navegador e guarda as telas
-python3 tests/e2e/update.py                      # atualiza versões antigas reais, volta, quebra e derruba
+python3 tests/e2e/update.py                      # atualiza versões antigas reais, volta, quebra, derruba e troca o driver da placa
 python3 tests/e2e/audio.py                       # o que "dublado" e "legendado" baixariam, com um site de busca falso
 python3 tests/e2e/providers.py                   # o gluetun aceita o que geramos para cada provedor?
 python3 tests/e2e/alerts.py --vpn /tmp/wg.conf   # derruba a VPN, enche um disco, some com as pastas e confere os avisos
@@ -160,6 +161,6 @@ python3 tests/e2e/password.py                    # muda a conta durante a instal
 python3 tests/e2e/run.py --clean && tests/e2e/fake-vpn.sh down
 ```
 
-Os testes não cobrem a instalação do driver NVIDIA, discos físicos (só virtuais), pastas da rede, a conexão com provedores de VPN reais, o Watchtower em uso nem a chegada de um aviso a um celular de verdade.
+Os testes não cobrem o driver da NVIDIA em uma placa de verdade, discos físicos (só virtuais), pastas da rede, a conexão com provedores de VPN reais, o Watchtower em uso nem a chegada de um aviso a um celular de verdade.
 
 A fonte Barlow é distribuída sob a [SIL Open Font License](homelab_wizard/web/fonts/OFL.txt).

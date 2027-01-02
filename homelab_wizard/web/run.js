@@ -29,6 +29,24 @@ function rackStates({ kind, steps, error }, services) {
   }));
 }
 
+// Pede o reinício e espera o servidor voltar. `back`: o que a página vai pedir na volta.
+async function reboot(root, back) {
+  await api("POST", "/api/reboot").catch((e) => { if (e.code !== "offline") throw e; });
+  const title = el("h1", { tabindex: "-1" }, t("reboot.going"));
+  root.replaceChildren(header(), el("div", { class: "layout" }, el("main", {}, el("div", { class: "intro" }, title, el("p", {}, t("reboot.wait")), el("p", {}, back)))));
+  setTimeout(() => title.focus()); // espera a pergunta fechar
+  // O reinício derruba as sessões: sem a desta página, o servidor já voltou. Um celular com a tela apagada pode não ver que ele saiu do ar.
+  const signedIn = () => fetch("/api/session").then((r) => r.json()).then((s) => s.authenticated, () => null);
+  (async () => {
+    for (let still = 0; still < 60; await sleep(3000)) { // se ele não desligar em três minutos, mostra o painel de novo
+      const now = await signedIn();
+      if (now === false) break;
+      if (now) still++;
+    }
+    location.reload();
+  })();
+}
+
 const restore = (id) => api("POST", "/api/panel/restore", { id });
 const when = (backup) => new Date(backup.created * 1000).toLocaleString(document.documentElement.lang, { dateStyle: "long", timeStyle: "short" });
 
@@ -143,15 +161,9 @@ export async function installing(root, system, { onDone, onChange, onPanel }) {
     }
     if (s.phase === "reboot") {
       title.textContent = t("reboot.title");
-      intro.textContent = t("reboot.intro");
-      result.replaceChildren(el("div", { class: "actions" }, asyncButton(t("reboot.now"), t("reboot.waiting"), async () => {
-        await api("POST", "/api/reboot").catch((e) => { if (e.code !== "offline") throw e; });
-        await sleep(20000);
-        for (;;) { // volta sozinho quando o servidor responder; vai pedir o código de novo
-          await sleep(3000);
-          if (await fetch("/api/session").then((r) => r.ok, () => false)) location.reload();
-        }
-      }, (n) => result.append(n))));
+      const back = t(system.applied ? "reboot.back_login" : "reboot.back_code");
+      intro.textContent = `${t("reboot.intro")} ${back}`;
+      result.replaceChildren(el("div", { class: "actions" }, asyncButton(t("reboot.now"), t("reboot.waiting"), () => reboot(root, back), (n) => result.append(n))));
       return;
     }
     const resuming = s.phase === "resume";
@@ -237,6 +249,7 @@ export async function panel(root, system, { onChange, onIndexers, onLogout, onJo
     el("div", { class: "actions" }, button(t("password.change"), () => askPassword(system.config.username, onJob), "quiet small")));
   const unfinished = el("div");
   const missing = el("div", { class: "stack" });
+  const card = el("div");
   const title = el("h1", { tabindex: "-1" }, t("panel.title"));
   const updating = button(t("panel.update"), () => confirm(t("update.ask"), [t("update.ask_text")], t("panel.update"), async () => {
     await api("POST", "/api/panel/update");
@@ -244,9 +257,9 @@ export async function panel(root, system, { onChange, onIndexers, onLogout, onJo
   }), "quiet small");
   root.replaceChildren(
     header(button(t("panel.indexers"), onIndexers, "quiet small"), button(t("panel.change"), onChange, "quiet small"), updating, button(t("panel.logout"), onLogout, "quiet small")),
-    el("div", { class: "layout" }, el("main", {}, el("div", { class: "intro" }, title, missing, top), unfinished, message, apps, alerts, password, backups), aside));
+    el("div", { class: "layout" }, el("main", {}, el("div", { class: "intro" }, title, missing, card, top), unfinished, message, apps, alerts, password, backups), aside));
 
-  const led = (s) => ({ waiting: "waiting", returning: "busy" }[s.state]
+  const led = (s) => ({ waiting: "waiting", no_card: "waiting", returning: "busy" }[s.state]
     || (s.state !== "running" || s.health === "unhealthy" ? "fail" : s.health === "starting" ? "busy" : "on"));
   const url = (port) => `http://${location.hostname}:${port}`;
 
@@ -256,9 +269,10 @@ export async function panel(root, system, { onChange, onIndexers, onLogout, onJo
     const waiting = p.services.filter((s) => s.state === "waiting");
     const vpn = p.services.find((s) => s.name === "gluetun");
     drawMissing(p.missing, waiting);
+    drawCard(p.card, p.services.find((s) => s.name === "jellyfin").state === "running");
     top.replaceChildren(...[
       broken.length ? note("bad", t("panel.broken", { names: broken.map((s) => serviceName(s.name)).join(", ") }))
-        : !p.password_pending && !waiting.length && el("p", {}, t("panel.all_good", { username: p.username })),
+        : !p.password_pending && p.services.every((s) => led(s) !== "waiting") && el("p", {}, t("panel.all_good", { username: p.username })),
       p.vpn.enabled && !waiting.includes(vpn) && (led(vpn) === "on" ? note("good", t("panel.vpn_on", { ip: p.vpn.ip || "?" })) : note("bad", t("panel.vpn_off"))),
       !p.vpn.enabled && note("", t("panel.no_vpn")),
       ...p.low_disks.map((d) => note("", t(`alert.${d.name}`, { size: size(d.free) }))),
@@ -267,9 +281,9 @@ export async function panel(root, system, { onChange, onIndexers, onLogout, onJo
       apps.replaceChildren(...p.services.map((s) => el("li", {},
         el("div", { class: "what" }, s.port ? el("a", { href: url(s.port), target: "_blank", rel: "noopener" }, serviceName(s.name)) : el("strong", {}, serviceName(s.name)),
           el("span", { class: "hint" }, t(`about.${s.name}`))),
-        el("span", { class: "state" }, el("span", { class: `led ${led(s)}` }), t(`state.${led(s)}`)),
+        el("span", { class: "state" }, el("span", { class: `led ${led(s)}` }), t(`state.${s.state === "no_card" ? s.state : led(s)}`)),
         el("span", { class: "do" }, button(t("panel.logs"), () => logs(s.name), "quiet small"),
-          s.state !== "waiting" && asyncButton(t("panel.restart"), t("panel.restarting"), async () => { await api("POST", "/api/panel/restart", { service: s.name }); document.activeElement?.blur(); await refresh(); }, say, "quiet small")))));
+          s.state !== "waiting" && !(p.card && s.name === "jellyfin") && asyncButton(t("panel.restart"), t("panel.restarting"), async () => { await api("POST", "/api/panel/restart", { service: s.name }); document.activeElement?.blur(); await refresh(); }, say, "quiet small")))));
     }
     aside.replaceChildren(rack({ services: system.services, config: system.config, disk: p.storage, states: Object.fromEntries(p.services.map((s) => [s.name, led(s)])) }),
       el("p", { class: "legend" }, t("panel.files", { path: p.stack_dir })));
@@ -294,6 +308,16 @@ export async function panel(root, system, { onChange, onIndexers, onLogout, onJo
         ["refused", "remote", "unmounted"].includes(m.state) && el("div", {}, asyncButton(t("missing.mount"), t("media.mounting"),
           async () => { await api("POST", "/api/panel/disk"); await refresh(); }, (n) => answer.replaceChildren(n), "small")), answer));
     }));
+  }
+
+  let problem = "";
+  function drawCard(now, on) {
+    if (`${now} ${on}` === problem) return; // não troca o botão que a pessoa está usando
+    problem = `${now} ${on}`;
+    const back = t("reboot.back_login");
+    card.replaceChildren(...(now ? [note(on ? "" : "bad", el("div", { class: "stack" },
+      el("p", {}, el("strong", {}, t(`card.${now}_title`)), " ", t(`card.${now}`), now === "reboot" && ` ${t(on ? "card.on" : "card.off")}`),
+      now === "reboot" && el("div", {}, button(t("reboot.now"), () => confirm(t("reboot.ask"), [t("reboot.ask_text"), back], t("reboot.now"), () => reboot(root, back)), "small"))))] : []));
   }
 
   let pending = false;

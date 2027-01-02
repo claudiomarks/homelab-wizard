@@ -18,7 +18,7 @@ import urllib.request
 from . import backup, compose, settings, system
 from .apps import arr, bazarr, deluge, jellyfin, seerr
 from .auth import check_secret, hash_secret
-from .catalog import (GLUETUN_IMAGE, SERVICES, TORRENT_DIRS, WITH_SETTINGS, behind_vpn, enabled_services,
+from .catalog import (GLUETUN_IMAGE, SERVICES, TORRENT_DIRS, WITH_SETTINGS, enabled_services,
                       internal_host, libraries, profile_name, quality_of)
 from .errors import WizardError
 from .guard import Guard
@@ -256,6 +256,7 @@ class Installer:
 
     def start_update(self, config):
         self.guard.require(config)
+        self.guard.require_card(config)
         self.refuse_if_name_taken()
         with self.lock:
             self.refuse_if_busy()
@@ -271,6 +272,8 @@ class Installer:
         for use in self.guard.missing(config):  # a pessoa pode ter trocado de disco depois porque aquele quebrou
             config["paths"][use] = self.store.applied["paths"][use]
         self.guard.require(config)
+        if not self.store.get("job"):  # se ela já tinha começado, está tudo parado, e os outros ainda podem ligar
+            self.guard.require_card(config)
         self.refuse_if_name_taken()
         with self.lock:
             self.refuse_if_busy()
@@ -338,7 +341,19 @@ class Installer:
         if job:
             self._recover(job)
         else:
+            self._card_is_back(self.store.applied)
             self.finish_password()
+
+    def _card_is_back(self, config):
+        """Liga o Jellyfin que parou enquanto a placa esperava este reinício: o Docker não tenta de novo em todos os casos."""
+        if config["gpu"] != "nvidia":
+            return
+        off = [c["ID"] for c in self.containers() if c["Service"] == "jellyfin" and c["State"] in ("created", "exited")]
+        # Sem erro nenhum, foi a pessoa que o parou.
+        if off and system.run(["docker", "inspect", "--format", "{{.State.Error}}", *off]).stdout.strip() and not self.guard.card(config):
+            print("a placa voltou; ligando: jellyfin", file=sys.stderr, flush=True)
+            with self._minding():
+                system.run(["docker", "start", *off], timeout=60, check=False)
 
     def _recover(self, job):
         """O servidor desligou com os serviços parados: termina ou desfaz o que estava em andamento."""
@@ -377,10 +392,11 @@ class Installer:
 
     def resume(self):
         """Os discos estão no lugar: religa o que `hold` parou e continua o que ficou pela metade ao desligar o servidor."""
-        held = self.store.get("held")
-        if held and not (self.leftover and self.store.get("job")):  # uma atualização pela metade já termina ligando todos
+        held = set(self.store.get("held") or [])
+        stay = {"jellyfin"} if "jellyfin" in held and self.guard.card(self.store.applied) else set()  # ele ainda não ligaria
+        if held - stay and not (self.leftover and self.store.get("job")):  # uma atualização pela metade já termina ligando todos
             off = {c["Service"]: c["ID"] for c in self.containers()
-                   if c["Service"] in held and c["State"] in ("created", "exited", "dead")}
+                   if c["Service"] in held - stay and c["State"] in ("created", "exited", "dead")}
             if off:
                 print("o disco voltou; ligando:", *off, file=sys.stderr, flush=True)
                 with self._minding():
@@ -389,8 +405,8 @@ class Installer:
                         wait_healthy(lambda: off["gluetun"], 60)
                     # `up` poderia trocar a versão de um serviço sem backup.
                     system.run(["docker", "start", *off.values()], timeout=300)
-        if held:
-            self.store.set("held", None)
+        if held != stay:
+            self.store.set("held", sorted(stay) or None)
         if self.leftover:
             self._unfinished()
             self.leftover = False
@@ -478,7 +494,8 @@ class Installer:
             system.run(["modprobe", "tun"])
 
     def step_gpu(self, config):
-        if not system.nvidia_driver_ready():
+        outdated = system.nvidia_outdated()  # o Ubuntu já instalou o driver novo: só falta reiniciar
+        if not outdated and not system.nvidia_driver_ready():
             self.stream(["apt-get", "update"], env=APT_ENV)
             self.stream(["apt-get", "install", "-y", "ubuntu-drivers-common"], env=APT_ENV)
             self.stream(["ubuntu-drivers", "install"], env=APT_ENV)
@@ -496,7 +513,7 @@ class Installer:
             self.stream(["systemctl", "restart", "docker"])
         if not system.nvidia_driver_ready():
             # Driver recém-instalado: o módulo do kernel só carrega depois de reiniciar.
-            if self.store.get("gpu_rebooted"):
+            if self.store.get("gpu_rebooted") and not outdated:
                 raise WizardError("gpu_driver_failed", 500)
             self.store.set_phase("installing", gpu_rebooted=True)
             raise RebootRequired
@@ -652,17 +669,19 @@ class Installer:
         try:
             self.stream(self.compose_cmd("up", "-d", "--remove-orphans"), timeout=600)
         except WizardError:
-            if not config["vpn"]["enabled"]:
+            vpn = ["gluetun"] if config["vpn"]["enabled"] else []
+            if not vpn and not self.guard.card(config):
                 raise
-            # Sem VPN o Compose desiste de tudo. O que não depende dela pode funcionar, e o resto pode
-            # ficar ligado: o gluetun bloqueia a internet deles até a VPN voltar.
-            for inside in (False, True):
-                names = [n for n in enabled_services(config) if behind_vpn(config, n) == inside]
-                system.run(self.compose_cmd("up", "-d", "--no-deps", *names), check=False, timeout=300)
-            status = wait_healthy(lambda: self.compose("ps", "-aq", "gluetun").stdout.strip(), 1)
-            if status == "healthy":
-                raise
-            raise self.vpn_problem(status)
+            # Quando um serviço não liga, o Compose desiste dos outros. Um por vez, só fica parado quem não consegue.
+            # Os que usam a VPN podem ligar mesmo sem ela: o gluetun bloqueia a internet deles até o túnel voltar.
+            for name in vpn + enabled_services(config):
+                system.run(self.compose_cmd("up", "-d", "--no-deps", name), check=False, timeout=300)
+            self.guard.require_card(config)  # antes da VPN, que ainda pode estar conectando
+            if vpn:
+                status = wait_healthy(lambda: self.compose("ps", "-aq", "gluetun").stdout.strip(), 1)
+                if status != "healthy":
+                    raise self.vpn_problem(status)
+            raise
         finally:
             if self.store.get("job"):
                 self._job(None)

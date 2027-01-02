@@ -128,7 +128,9 @@ class App:
         return self.inst.snapshot(int(since) if since.isdigit() else 0)
 
     def reboot(self, req):
-        if self.store.phase != "reboot":
+        self.inst.refuse_if_busy()
+        config = self.store.applied
+        if self.store.phase != "reboot" and not (config and self.inst.guard.card(config, off=False) == "reboot"):
             raise WizardError("reboot_not_needed", 409)
         system.run(["systemctl", "reboot"])
         return {"ok": True}
@@ -154,6 +156,7 @@ class App:
         missing = self.inst.guard.missing(c)
         waiting, held = self.inst.guard.waiting(c, missing), self.store.get("held") or []
         by_name = {x["Service"]: x for x in self.inst.containers()}
+        card = self.inst.guard.card(c, off=by_name.get("jellyfin", {}).get("State") != "running")
         names = (["gluetun"] if c["vpn"]["enabled"] else []) + enabled_services(c)
         services = []
         for n in names:
@@ -161,13 +164,15 @@ class App:
             state = x.get("State", "missing")
             if n in waiting:
                 state = "waiting"
+            elif n == "jellyfin" and card and state != "running":
+                state = "no_card"
             elif n in held and state != "running" and not self.inst.guard.trouble:
                 state = "returning"  # o disco voltou, e ele já vai ligar
             services.append({"name": n, "state": state, "health": x.get("Health", ""),
                              "status": x.get("Status", ""), "port": c["ports"].get(n)})
         return {"services": services, "vpn": {"enabled": c["vpn"]["enabled"],
                                               "ip": self.inst.vpn_ip() if c["vpn"]["enabled"] else None},
-                "missing": self.inst.guard.describe(missing),
+                "missing": self.inst.guard.describe(missing), "card": card,
                 "storage": None if "data" in missing else system.location(c["paths"]["data"]), "stack_dir": self.opt.stack_dir,
                 "low_disks": alerts.low_disks(c, missing), "alerts": (self.store.get("alerts") or {}).get("topic"),
                 "username": c["username"], "running": self.inst.running, "password_pending": bool(self.inst.old_passwords),
@@ -187,6 +192,8 @@ class App:
         name, config, guard = self._service(req), self._applied(), self.inst.guard
         if name in guard.waiting(config, guard.missing(config)):
             guard.require(config)
+        if name == "jellyfin":
+            guard.require_card(config)
         self.inst.compose("restart", name, timeout=120)
         return {"ok": True}
 

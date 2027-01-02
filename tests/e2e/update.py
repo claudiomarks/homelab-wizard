@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Atualizar, voltar atrás, versão nova quebrada e queda no meio do backup, com versões reais.
+"""Atualizar, voltar atrás, versão nova quebrada, queda no meio do backup e driver da placa trocado, com versões reais.
 
 Instala um Sonarr e um Jellyfin antigos e deixa o painel atualizá-los para os atuais, o que
-converte os bancos de dados. Uso: update.py [--vpn arquivo.conf] [--part versions|failures|vpn]
+converte os bancos de dados. Uso: update.py [--vpn arquivo.conf] [--part versions|failures|vpn|card]
 
 As partes mexem nas mesmas marcas `latest`: não rode duas ao mesmo tempo, nem com browser.py.
 """
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -27,6 +28,24 @@ WITH_LOGIN = {"painel", "deluge", "sonarr", "radarr", "prowlarr", "jellyfin", "s
 BROKEN = "hwtest-broken:latest"
 VPN_SERVER = "hwtest-wgserver"  # criado por fake-vpn.sh
 PORT = 28800
+# Uma placa NVIDIA de mentira: sem o link `placa`, o container do Jellyfin não liga, como quando o driver muda com o servidor ligado.
+FAKE_CARD = """
+import os
+from homelab_wizard import compose, system
+from homelab_wizard.installer import Installer
+build = compose.build
+def with_fake_card(*args):
+    stack, env = build(*args)
+    jellyfin = stack["services"]["jellyfin"]
+    assert jellyfin.pop("runtime") == "nvidia"
+    jellyfin["environment"] = [e for e in jellyfin["environment"] if not e.startswith("NVIDIA")]
+    jellyfin["devices"] = ["{work}/placa:/dev/placa"]
+    return stack, env
+compose.build = with_fake_card
+Installer.step_gpu = lambda self, config: None
+system.NVIDIA_LOADED, system.NVIDIA_LIBRARIES = "{work}/driver-em-uso", "{work}/lib/libnvidia-ml.so.1"
+system.nvidia_driver_ready = lambda: os.path.exists("{work}/placa")
+"""
 failures = 0
 
 
@@ -41,13 +60,17 @@ def check(name, ok, detail=""):
 
 
 class Scenario:
-    def __init__(self, box, vpn, old):
-        self.box, self.vpn, self.old = box, vpn, old
+    def __init__(self, box, vpn, old, gpu="none"):
+        self.box, self.vpn, self.old, self.gpu = box, vpn, old, gpu
         self.shims = f"{box.work}/shims"
+        if gpu == "nvidia":
+            box.setup = FAKE_CARD.format(work=box.work)
 
     def install(self):
         self.api = Api(PORT)
         assert self.api("POST", "/api/login", {"code": self.box.start()})["ok"]
+        if self.gpu == "nvidia":
+            self.driver_in_use("1.0")
         for repo, version in self.old.items():
             pull(f"{repo}:{version}")
             docker("tag", f"{repo}:{version}", f"{repo}:latest")
@@ -55,7 +78,7 @@ class Scenario:
         self.ports = {n: PORT + 1 + i for i, n in enumerate(system["config"]["ports"])}
         w = self.box.work
         body = {"ports": self.ports, "paths": {"data": f"{w}/data", "appdata": f"{w}/appdata"}, "username": USER,
-                "password": PASSWORD, "services": {n: False for n in ("sonarr_anime", "lidarr", "bazarr", "watchtower")},
+                "password": PASSWORD, "gpu": self.gpu, "services": {n: False for n in ("sonarr_anime", "lidarr", "bazarr", "watchtower")},
                 "vpn": {"enabled": bool(self.vpn), "mode": "file"}}
         if self.vpn:
             with open(self.vpn) as f:
@@ -90,6 +113,16 @@ class Scenario:
     def states(self):
         return {s["name"]: s["state"] for s in self.api("GET", "/api/panel")["services"]}
 
+    def all_running(self, seconds=90):
+        end = time.monotonic() + seconds
+        while set(self.states().values()) != {"running"} and time.monotonic() < end:
+            time.sleep(1)
+        return set(self.states().values()) == {"running"}
+
+    def started(self):
+        ids = docker("ps", "-aq", "--filter", f"label=com.docker.compose.project={self.box.project}").split()
+        return set(docker("inspect", "--format", "{{.Id}} {{.State.StartedAt}}", *ids).splitlines())
+
     def backups(self):
         return self.api("GET", "/api/panel")["backups"]
 
@@ -117,6 +150,23 @@ class Scenario:
         self.box.stop()
         self.box.serve({**os.environ, "PATH": f"{self.shims}:{os.environ['PATH']}"})
         self.login()
+
+    def driver_in_use(self, version):
+        """O servidor ligou com este driver, e os containers abrem a placa."""
+        with open(f"{self.box.work}/driver-em-uso", "w") as f:
+            f.write(version)
+        os.symlink("/dev/null", f"{self.box.work}/placa")
+
+    def new_driver(self, version):
+        """Os comandos com que o Ubuntu o atualizaria: o que está em uso ainda é o de antes, e nenhum container novo abre a placa."""
+        library = f"{self.box.work}/lib/libnvidia-ml.so"
+        return f"mkdir -p {self.box.work}/lib; touch {library}.{version}; ln -sfn {library}.{version} {library}.1; rm -f {self.box.work}/placa"
+
+    def reboot(self, version):
+        """O servidor reinicia: o driver instalado entra em uso, e o painel liga de novo."""
+        self.box.stop()
+        self.driver_in_use(version)
+        self.serve_with_shims()
 
     # ------------------------------------------------------------
 
@@ -228,6 +278,40 @@ class Scenario:
         check("na versão de antes, porque o backup não terminou", self.versions() == before, self.versions())
         check("backup incompleto não aparece", len(self.backups()) == count)
 
+    def driver_updated(self):
+        """O Ubuntu atualiza o driver da placa com o servidor ligado."""
+        work, real = self.box.work, {name: shutil.which(name) for name in ("systemctl", "tar")}
+        self.shim("systemctl", f'[ "$1" = reboot ] && exec touch {work}/reiniciou\nexec {real["systemctl"]} "$@"\n')
+        self.serve_with_shims()  # daqui em diante, o pedido de reinício não chega a este computador
+        before = self.started()
+        check("com a placa em ordem, nada a avisar", self.api("GET", "/api/panel")["card"] is None and self.all_running(), self.states())
+        subprocess.run(self.new_driver("2.0"), shell=True, check=True)
+        card = self.api("GET", "/api/panel")["card"]
+        check("o driver muda: o painel avisa, e tudo segue no ar", card == "reboot" and self.all_running(), (card, self.states()))
+        got = [self.api("POST", f"/api/panel/{path}", {"service": "jellyfin"}).get("error") for path in ("restart", "update")]
+        check("nada para o Jellyfin, que não ligaria de novo", got == ["gpu_outdated"] * 2 and self.started() == before, got)
+        # O Watchtower, por exemplo, troca o container por conta própria.
+        subprocess.run(["docker", "compose", "-p", self.box.project, "up", "-d", "--no-deps", "--force-recreate", "jellyfin"],
+                       cwd=f"{work}/stack", capture_output=True)
+        check("parado, só ele espera a placa", {n: s for n, s in self.states().items() if s != "running"} == {"jellyfin": "no_card"}, self.states())
+        check("o botão reinicia o servidor", self.api("POST", "/api/reboot").get("ok") and os.path.exists(f"{work}/reiniciou"))
+        self.reboot("2.0")
+        check("depois disso, ele volta sozinho", self.all_running(), self.states())
+
+        before = self.versions()
+        self.shim("tar", f'{self.new_driver("3.0")}\nexec {real["tar"]} "$@"\n')  # o driver muda com tudo parado para o backup
+        s = self.job("/api/panel/update")
+        os.unlink(f"{self.shims}/tar")
+        check("no meio de uma atualização, o erro fala da placa", s["error"] and s["error"]["error"] == "gpu_outdated", s["error"])
+        check("e os outros serviços voltam", {n: s for n, s in self.states().items() if s != "running"} == {"jellyfin": "no_card"}, self.states())
+        saved = {"id": self.backups()[0]["id"]}
+        got = self.api("POST", "/api/panel/restore", saved).get("error")
+        check("voltar também espera o reinício", got == "gpu_outdated", got)
+        self.reboot("3.0")
+        check("depois dele, o Jellyfin volta", self.all_running(), self.states())
+        s = self.job("/api/panel/restore", saved)
+        check("e dá para voltar à versão de antes", not s["error"] and self.versions() == before, s["error"])
+
 
 def versions(s):
     s.update_and_back()
@@ -242,7 +326,11 @@ def vpn(s):
     s.update_without_vpn()
 
 
-PARTS = {"versions": (versions, {**SONARR, **JELLYFIN}), "failures": (failures_part, SONARR), "vpn": (vpn, SONARR)}
+def card(s):
+    s.driver_updated()
+
+
+PARTS = {"versions": (versions, {**SONARR, **JELLYFIN}), "failures": (failures_part, SONARR), "vpn": (vpn, SONARR), "card": (card, SONARR)}
 
 
 def main():
@@ -255,7 +343,7 @@ def main():
         run, old = PARTS[name]
         box = Sandbox("hwupdate", PORT)
         try:
-            scenario = Scenario(box, a.vpn, old)
+            scenario = Scenario(box, a.vpn, old, "nvidia" if name == "card" else "none")
             scenario.install()
             run(scenario)
         finally:

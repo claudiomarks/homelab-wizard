@@ -607,6 +607,38 @@ class GpuTest(Case):
         self.assertEqual([g["vendor"] for g in found], ["intel", "nvidia"])
         self.assertIn("GTX 1050", found[1]["name"])
 
+    def test_a_broken_card_may_never_answer(self):
+        with mock.patch.object(system.shutil, "which", return_value="/usr/bin/nvidia-smi"):
+            for answer, ready in ((types.SimpleNamespace(returncode=0), True), (types.SimpleNamespace(returncode=18), False),
+                                  (WizardError("command_timeout", 500, command="nvidia-smi"), False)):
+                with mock.patch.object(system, "run", side_effect=[answer]):
+                    self.assertEqual(system.nvidia_driver_ready(), ready)
+
+    def test_driver_updated_while_the_server_is_on(self):
+        with tempfile.TemporaryDirectory() as d:
+            loaded, uptime, link = pathlib.Path(d, "version"), pathlib.Path(d, "uptime"), pathlib.Path(d, "x86_64-linux-gnu/libnvidia-ml.so.1")
+            link.parent.mkdir()
+
+            def install(version):
+                link.unlink(missing_ok=True)
+                link.symlink_to(f"libnvidia-ml.so.{version}")
+                link.with_name(f"libnvidia-ml.so.{version}").touch()
+            with mock.patch.multiple(system, NVIDIA_LOADED=str(loaded), NVIDIA_LIBRARIES=d + "/*/libnvidia-ml.so.1", UPTIME=str(uptime)):
+                uptime.write_text("86400.52 1000.10\n")
+                self.assertFalse(system.nvidia_outdated())  # nenhum driver em uso
+                loaded.write_text("580.196.07\n")
+                self.assertFalse(system.nvidia_outdated())  # nem instalado
+                install("580.196.07")
+                self.assertFalse(system.nvidia_outdated())
+                install("580.196.11")
+                self.assertTrue(system.nvidia_outdated())
+                uptime.write_text("0.00 0.00\n")  # acabou de reiniciar, e nada mudou: insistir não adianta
+                with mock.patch.object(system.time, "time", return_value=system.time.time() + 5):
+                    self.assertFalse(system.nvidia_outdated())
+                uptime.write_text("86400.52 1000.10\n")
+                link.with_name("libnvidia-ml.so.580.196.11").unlink()  # no meio da troca
+                self.assertFalse(system.nvidia_outdated())
+
 
 class PortsTest(Case):
     def test_conflicts_and_suggestions(self):
@@ -1143,7 +1175,7 @@ class FakeServices:
         return [c["fields"][1]["value"] for c in self.clients[app]]
 
 
-class MissingDiskTest(Case):
+class ServerCase(Case):
     """O que systemd e Docker fariam: um disco do fstab que some e volta, com os serviços em volta dele."""
 
     MEDIA = {"deluge", "sonarr", "radarr", "jellyfin", "lidarr", "bazarr"}
@@ -1159,7 +1191,7 @@ class MissingDiskTest(Case):
         self.config = config(paths={"data": self.hd + "/data", "appdata": self.other}, vpn={"enabled": True})
         self.store.set_phase("done", applied=self.config, config=self.config)
         self.plugged, self.mounted, self.opens, self.fstype = 1, True, True, "ext4"
-        self.done, self.stuck, self.in_use = [], set(), False
+        self.done, self.stuck, self.in_use, self.errors = [], set(), False, {}
         self.up = {n: "running" for n in ["gluetun", *installer.enabled_services(self.config)]}
         for p in (mock.patch.object(system, "run", self.run_command), mock.patch.object(system, "mounts", self.mounts),
                   mock.patch.object(installer, "wait_healthy", lambda container, seconds: self.done.append(f"espera {container()}")),
@@ -1200,6 +1232,8 @@ class MissingDiskTest(Case):
             self.up.update({n: "running" for n in cmd[2:] if n not in self.stuck})
             if self.stuck & set(cmd[2:]):
                 raise WizardError("command_failed", detail="port is already allocated")
+        elif cmd[:2] == ["docker", "inspect"]:
+            return types.SimpleNamespace(stdout=self.errors.get(cmd[-1], "") + "\n", returncode=0)
         return types.SimpleNamespace(stdout="Mounting /mnt/hd...\nmount: /mnt/hd: wrong fs type.\nFailed.\n", returncode=0)
 
     def compose(self, verb, *args, **kw):
@@ -1218,6 +1252,8 @@ class MissingDiskTest(Case):
     def off(self):
         return {n for n, s in self.up.items() if s != "running"}
 
+
+class MissingDiskTest(ServerCase):
     def test_comes_and_goes(self):
         self.assertEqual(self.after(3), [])
         self.assertEqual(self.after(3, plugged=None, mounted=False), [("stop", self.MEDIA)])
@@ -1394,6 +1430,132 @@ class MissingDiskTest(Case):
             self.launch.assert_called_once_with(mock.ANY, launched, self.config)
             # Uma atualização pela metade já termina ligando todos.
             self.assertEqual([d[0] for d in self.done], [] if job else ["start"])
+
+
+class CardTest(ServerCase):
+    """O driver da NVIDIA é atualizado com o servidor ligado: o Jellyfin continua no ar, mas não liga até reiniciar."""
+
+    def setUp(self):
+        self.outdated, self.answers, self.asked = False, True, 0
+        for name, answer in (("nvidia_outdated", lambda: self.outdated), ("nvidia_driver_ready", self.ask)):
+            p = mock.patch.object(system, name, answer)
+            p.start()
+            self.addCleanup(p.stop)
+        super().setUp()
+        self.config["gpu"] = "nvidia"
+        self.store.set_phase("done", applied=self.config)
+        self.after()
+
+    def ask(self):
+        self.asked += 1
+        return self.answers and not self.outdated
+
+    def test_what_keeps_it_from_starting(self):
+        card = self.inst.guard.card
+        self.assertEqual((card(self.config), self.asked), (None, 1))
+        self.assertEqual((card(self.config, off=False), self.asked), (None, 1))  # ligado, não há por que acordar a placa
+        self.answers = False
+        self.assertEqual((card(self.config), card(self.config, off=False)), ("failed", None))
+        self.outdated = True
+        self.assertEqual((card(self.config), card(self.config, off=False)), ("reboot", "reboot"))
+        self.assertEqual([card({**self.config, "gpu": gpu}) for gpu in ("none", "intel", "amd")], [None] * 3)
+
+    def test_keeps_running(self):
+        self.assertEqual(self.after(3, outdated=True), [])
+        self.assertEqual((self.off(), self.store.get("held")), (set(), None))
+
+    def test_disk_comes_back_first(self):
+        self.after(plugged=None, mounted=False, outdated=True)
+        self.assertEqual(self.after(2, plugged=2), ["mount", ("start", self.MEDIA - {"jellyfin"})])
+        self.assertEqual((self.off(), self.store.get("held")), ({"jellyfin"}, ["jellyfin"]))
+        with mock.patch.object(installer.Installer, "containers", side_effect=AssertionError("pergunta ao Docker sem precisar")), \
+                mock.patch.object(self.store, "set", side_effect=AssertionError("grava sem nada mudar")):
+            self.assertEqual(self.after(3), [])
+        self.turn_on()  # o servidor reiniciou
+        self.assertEqual(self.after(2, outdated=False), [("start", {"jellyfin"})])
+        self.assertEqual((self.off(), self.store.get("held")), (set(), None))
+
+    def test_comes_back_after_the_restart(self):
+        for state, error, expected in (("running", "", []), ("created", "nvidia-container-cli: mismatch", [("start", {"jellyfin"})]),
+                                       ("exited", "OCI runtime create failed", [("start", {"jellyfin"})]),
+                                       ("exited", "", [])):  # foi a pessoa que o parou
+            self.up["jellyfin"], self.errors = state, {"jellyfin": error}
+            self.turn_on()
+            self.assertEqual(self.after(3), expected, state)
+
+        self.up["jellyfin"], self.errors = "exited", {"jellyfin": "OCI runtime create failed"}
+        self.turn_on()
+        self.assertEqual(self.after(3, answers=False), [])  # a placa não voltou: o painel explica
+        self.turn_on()
+        self.stuck = {"jellyfin"}  # não liga por outro motivo: uma tentativa basta, e o resto continua
+        self.store.set_secret("old_passwords", ["x"])
+        run = lambda cmd, check=True, **kw: self.run_command(cmd) if check or cmd[1] != "start" else self.done.append(["start", *cmd[2:]])  # noqa: E731
+        with mock.patch.object(system, "run", run):
+            self.assertEqual(self.after(3, answers=True), [("start", {"jellyfin"})])
+        self.launch.assert_called_once()
+
+        self.config["gpu"] = "none"
+        self.store.set_phase("done", applied=self.config)
+        self.store.set_secret("old_passwords", None)
+        self.turn_on()
+        with mock.patch.object(installer.Installer, "containers", side_effect=AssertionError("só interessa a quem usa a placa")):
+            self.assertEqual(self.after(2), [])
+
+    def test_nothing_stops_what_would_not_come_back(self):
+        saved = {"config": self.config, "id": "1"}
+        with mock.patch.object(backup, "load", return_value=saved):
+            for self.outdated, self.answers, code in ((True, True, "gpu_outdated"), (False, False, "gpu_silent")):
+                self.fails(code, self.inst.start_update, self.config)
+                self.fails(code, self.inst.start_restore, "1")
+                self.launch.assert_not_called()
+            # A volta que já tinha começado deixou tudo parado: os outros serviços podem ligar.
+            self.store.set("job", {"kind": "restore", "id": "1"})
+            self.turn_on()
+            self.look()
+            self.assertEqual(self.launch.call_args.args[1][0], "restore")
+            # Quem foi para o processador não depende mais da placa.
+            self.store.set("job", None)
+            self.inst.start_update({**self.config, "gpu": "none"})
+
+    def test_changing_the_configuration(self):
+        """A etapa da placa: instala o driver, se faltar, e pede um reinício. Se ele não bastar, desiste."""
+        def step(**changes):
+            vars(self).update(changes)
+            with mock.patch.object(installer.shutil, "which", return_value="/usr/bin/nvidia-ctk"), \
+                    mock.patch.object(system, "nvidia_runtime_ready", return_value=True), mock.patch.object(self.inst, "stream") as stream:
+                try:
+                    self.inst.step_gpu(self.config)
+                    got = "pronta"
+                except (installer.RebootRequired, WizardError) as e:
+                    got = getattr(e, "code", "reiniciar")
+            return got, [c.args[0][:2] for c in stream.call_args_list]
+        driver = [["apt-get", "update"], ["apt-get", "install"], ["ubuntu-drivers", "install"]]
+        self.assertEqual(step(), ("pronta", []))
+        self.assertEqual(step(answers=False), ("reiniciar", driver))
+        self.assertEqual(step(), ("gpu_driver_failed", driver))
+        self.assertEqual(step(outdated=True), ("reiniciar", []))  # o Ubuntu trocou o driver de novo depois do reinício
+
+    def test_the_others_start_without_it(self):
+        """O Compose desiste de todos quando um não liga, como quando o driver muda no meio de uma atualização."""
+        def up(vpn, **changes):
+            vars(self).update(changes)
+            started = []
+            run = lambda cmd, **kw: started.append(cmd[cmd.index("--no-deps") + 1:])  # noqa: E731
+            with mock.patch.object(self.inst, "stream", side_effect=WizardError("command_failed")), mock.patch.object(system, "run", run), \
+                    mock.patch.object(installer, "wait_healthy", return_value=self.tunnel), \
+                    mock.patch.object(self.inst, "vpn_problem", return_value=WizardError("vpn_failed")):
+                with self.assertRaises(WizardError) as e:
+                    self.inst.step_start({**self.config, "vpn": {**self.config["vpn"], "enabled": vpn}})
+            return e.exception.code, started
+        each = [[name] for name in installer.enabled_services(self.config)]
+        vpn_first = [["gluetun"], *each]  # interrompido também, e sem ele os que usam a rede dele não ligam
+        self.tunnel = "starting"
+        self.assertEqual(up(False), ("command_failed", []))
+        self.assertEqual(up(False, outdated=True), ("gpu_outdated", each))
+        self.assertEqual(up(True), ("gpu_outdated", vpn_first))
+        self.assertEqual(up(True, outdated=False, answers=False), ("gpu_silent", vpn_first))
+        self.assertEqual(up(True, answers=True), ("vpn_failed", vpn_first))
+        self.assertEqual(up(True, tunnel="healthy"), ("command_failed", vpn_first))
 
 
 class MountsTest(Case):
@@ -2003,6 +2165,46 @@ class HttpTest(Case):
                               call("/api/panel/restart", service="seerr")["error"]], ["install_running"] * 2)
             self.assertEqual(call("/api/panel")["missing"], [])
 
+    def test_card_waiting_for_a_restart(self):
+        cookie = self.call("POST", "/api/login", {"code": self.code})[0].getheader("Set-Cookie").split(";")[0]
+        call = lambda path, **body: self.call("POST" if body else "GET", path, body or None, Cookie=cookie)[1]  # noqa: E731
+        inst, outdated, answers, done = self.app.inst, [False], [True], []
+        ps = [{"Service": n, "State": "running"} for n in installer.enabled_services(config())]
+        jellyfin = next(c for c in ps if c["Service"] == "jellyfin")
+        real = system.run
+
+        def run(cmd, **kw):
+            return done.append(cmd) if cmd[:2] == ["systemctl", "reboot"] else real(cmd, **kw)
+
+        def panel():
+            p = call("/api/panel")
+            return p["card"], next(s["state"] for s in p["services"] if s["name"] == "jellyfin")
+        with mock.patch.object(system, "nvidia_outdated", lambda: outdated[0]), mock.patch.object(system, "nvidia_driver_ready", lambda: answers[0]), \
+                mock.patch.object(system, "run", run), mock.patch.object(inst, "containers", return_value=ps), \
+                mock.patch.object(inst, "compose", lambda *args, **kw: done.append(list(args))):
+            self.assertEqual(call("/api/reboot", x=1)["error"], "reboot_not_needed")  # nada instalado ainda
+            self.store.set_phase("done", applied=config(gpu="nvidia", paths={"data": self.tmp.name, "appdata": self.tmp.name}))
+            self.assertEqual((panel(), call("/api/reboot", x=1)["error"]), ((None, "running"), "reboot_not_needed"))
+            outdated[0] = True
+            self.assertEqual(panel(), ("reboot", "running"))
+            for path, body in (("restart", {"service": "jellyfin"}), ("update", {"x": 1})):
+                self.assertEqual(call("/api/panel/" + path, **body)["error"], "gpu_outdated")
+            self.assertEqual(done, [])
+            self.assertEqual(call("/api/panel/restart", service="sonarr"), {"ok": True})
+            jellyfin["State"] = "exited"
+            self.assertEqual(panel(), ("reboot", "no_card"))
+            inst.minding = True  # uma atualização, por exemplo
+            self.assertEqual(call("/api/reboot", x=1)["error"], "install_running")
+            inst.minding = False
+            self.assertEqual(call("/api/reboot", x=1), {"ok": True})
+            self.assertEqual(done, [["restart", "sonarr"], ["systemctl", "reboot"]])
+            outdated[0], answers[0] = False, False  # reiniciou, e a placa não responde
+            self.assertEqual((panel(), call("/api/reboot", x=1)["error"]), (("failed", "no_card"), "reboot_not_needed"))
+            self.assertEqual(call("/api/panel/restart", service="jellyfin")["error"], "gpu_silent")
+            answers[0] = True
+            self.assertEqual(panel(), (None, "exited"))  # parou por outro motivo
+            self.assertEqual(call("/api/panel/restart", service="jellyfin"), {"ok": True})
+
     def test_password_change(self):
         self.store.set_phase("done", applied=config(), config=config())
         self.store.set_secret("password_hash", hash_secret("senha de agora"))
@@ -2083,7 +2285,8 @@ class TextsTest(Case):
             f"anime.{m}{s}" for m in ("shows", "folder", "server") for s in ("", "_hint")} | {
             f"alert.disk_{disk}" for disk in ("data", "system", "both")} | {
             f"missing.{m}" for m in ("data", "appdata", "folder", "gone", "checking", "refused", "remote", "unmounted")} | {
-            f"state.{led}" for led in ("on", "busy", "fail", "waiting")} | {
+            f"state.{led}" for led in ("on", "busy", "fail", "waiting", "no_card")} | {
+            f"card.{c}{s}" for c in ("reboot", "failed") for s in ("", "_title")} | {
             f"alerts.{state}{vpn}" for state in ("on", "off") for vpn in ("", "_vpn")} | {
             f"{kind}.{k}" for kind in ("update", "restore", "password") for k in ("title", "intro", "done", "failed")} if k not in texts], [])
 

@@ -2,6 +2,9 @@
 
 Um disco some por um cabo solto, por um defeito ou porque demorou a ligar depois de uma queda de energia. Quem já
 estava ligado fica com uma pasta vazia ou com erros, e continua assim depois que ele volta, até ser reiniciado.
+
+Com uma placa NVIDIA, diz também quando o Jellyfin não conseguiria ligar. Ele nunca é parado por causa dela: já
+ligado, continua funcionando.
 """
 
 import re
@@ -63,6 +66,25 @@ class Guard:
         """Recusa o que religaria os serviços sem os discos deles."""
         for gone in self.missing(config).values():
             raise WizardError("disk_missing", 409, path=gone["path"])
+
+    def card(self, config, off=True):
+        """Por que o Jellyfin não ligaria: "reboot", se o driver novo espera o servidor reiniciar, ou "failed", se a placa não responde.
+
+        Com ele ligado (`off=False`), a segunda pergunta não faz sentido e poderia acordar a placa à toa.
+        """
+        if config["gpu"] != "nvidia":
+            return None
+        if system.nvidia_outdated():
+            return "reboot"
+        return "failed" if off and not system.nvidia_driver_ready() else None
+
+    def require_card(self, config):
+        """Recusa o que pararia o Jellyfin sem conseguir ligá-lo de novo."""
+        card = self.card(config)
+        if card == "reboot":
+            raise WizardError("gpu_outdated", 409)
+        if card:
+            raise WizardError("gpu_silent", 409)
 
     def describe(self, missing):
         """O que falta, para o painel explicar. Um disco que guarda as mídias e os ajustes aparece uma vez só."""

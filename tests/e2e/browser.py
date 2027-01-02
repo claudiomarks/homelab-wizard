@@ -443,6 +443,7 @@ def password(p):
     p.check("e que ela voltou", g.get_by_text("A senha voltou a ser a que você usava").count() == 1)
     unfinished(p)
     missing_disk(p)
+    card(p)
 
 
 def missing_disk(p):
@@ -495,6 +496,81 @@ def missing_disk(p):
     g.unroute("**/api/panel")
     lost.wait_for(state="detached")
     p.check("uma resposta cortada vale como falta de conexão, e o painel se recupera", g.get_by_text("a mesma senha deste painel").count() == 1)
+
+
+def card(p):
+    """O driver da NVIDIA que espera o servidor reiniciar, com respostas inventadas; update.py testa o caso com serviços de verdade."""
+    g = p.g
+    ask = lambda path: g.request.get(f"http://127.0.0.1:{PORT}/api/{path}").json()  # noqa: E731
+    real, session, system, asked = ask("panel"), ask("session"), ask("system"), []
+    now = dict(real)
+    g.route("**/api/panel", lambda r: r.fulfill(json=now))
+    g.route("**/api/reboot", lambda r: (asked.append(1), r.fulfill(json={"ok": True})))  # o pedido nunca sai do navegador
+
+    def show(problem, state, text):
+        now.update(real | {"card": problem, "services": [s | {"state": state} if s["name"] == "jellyfin" else s for s in real["services"]]})
+        g.reload()
+        p.title("Seu media server")
+        g.get_by_text(text).first.wait_for()
+    row = g.locator(".apps li", has=g.get_by_role("link", name="Jellyfin", exact=True))
+    all_good, broken, button = (g.get_by_text("a mesma senha deste painel"), g.get_by_text("Com problema"),
+                                g.get_by_role("button", name="Reiniciar servidor", exact=True))
+    g.set_viewport_size({"width": 390, "height": 800})
+    show("reboot", "running", "Falta reiniciar o servidor.")
+    note = g.get_by_role("status").filter(has_text="Falta reiniciar o servidor.")
+    p.check("o painel pede o reinício e diz que o Jellyfin segue no ar", "continua funcionando" in note.inner_text() and button.count() == 1, note.inner_text())
+    p.check("os serviços continuam bem", (all_good.count(), broken.count()) == (1, 0))
+    p.check("só o Jellyfin fica sem o botão de reiniciar", (row.get_by_role("button").all_inner_texts(),
+            g.locator(".apps").first.get_by_role("button", name="Reiniciar").count()) == (["Registros"], len(real["services"]) - 1))
+    p.fits("aviso da placa no celular")
+    p.shot("32-placa-espera-reinicio")
+    show("failed", "no_card", "não está respondendo")
+    p.check("se a placa não volta, não oferece outro reinício", (button.count(), all_good.count(), broken.count()) == (0, 0, 0))
+    p.check("e o Jellyfin aparece esperando por ela", "esperando a placa" in row.inner_text(), row.inner_text())
+    p.shot("33-placa-nao-responde")
+    show("reboot", "no_card", "O Jellyfin parou")
+    p.check("parado, o aviso é um problema", g.get_by_role("alert").filter(has_text="só volta a ligar quando o servidor reiniciar").count() == 1)
+    for answer, title in (("Cancelar", "Seu media server"), ("Reiniciar servidor", "Reiniciando o servidor")):
+        p.click("Reiniciar servidor")
+        p.check("avisa de quem está assistindo", g.locator("dialog").get_by_text("vai ser interrompido").count() == 1)
+        p.shot("34-reiniciar-pergunta")
+        dialog(p, answer)
+        p.title(title)
+        p.check(f"{answer}: pedidos de reinício", len(asked) == (answer != "Cancelar"), asked)
+    p.check("o leitor de tela acompanha", g.evaluate("document.activeElement.innerText") == "Reiniciando o servidor")
+    p.fits("reiniciando no celular")
+    p.shot("35-reiniciando")
+    g.wait_for_timeout(4000)  # ainda desligando, ele responde
+    g.route("**/api/session", lambda r: r.abort())
+    g.wait_for_timeout(4000)
+    p.check("enquanto o servidor não volta, a página espera", g.locator("h1").inner_text() == "Reiniciando o servidor")
+    g.route("**/api/session", lambda r: r.fulfill(json=session | {"authenticated": False, "method": "password"}))
+    p.title("Entrar no painel")
+    g.unroute("**/api/session")
+    g.unroute("**/api/panel")
+
+    # O mesmo botão, quando é a instalação que pede: na primeira, a página volta a pedir o código.
+    g.set_viewport_size({"width": 1280, "height": 860})
+    steps = [{"id": "check", "status": "done"}, {"id": "gpu", "status": "reboot"}, {"id": "folders", "status": "pending"}]
+    g.route("**/api/install?*", lambda r: r.fulfill(json={"phase": "reboot", "running": False, "kind": "install", "steps": steps, "log": [], "error": None}))
+    for applied, text in ((True, "pede seu usuário e sua senha"), (False, "pede o código de instalação de novo")):
+        g.route("**/api/session", lambda r: r.fulfill(json=session | {"phase": "reboot"}))
+        g.route("**/api/system", lambda r: r.fulfill(json=system | {"applied": applied}))
+        g.reload()
+        p.title("Falta reiniciar o servidor")
+        p.check(f"na volta, a página {text}", text in g.locator(".intro").inner_text(), g.locator(".intro").inner_text())
+    p.shot("36-instalacao-pede-reinicio")
+    p.click("Reiniciar servidor")
+    p.title("Reiniciando o servidor")
+    p.check("a instalação também pede o reinício", len(asked) == 2 and text in g.locator(".intro").inner_text())
+    # Com a tela do celular apagada, a página não vê que o servidor saiu do ar.
+    g.route("**/api/session", lambda r: r.fulfill(json=session | {"authenticated": False, "installed": False, "method": "code"}))
+    p.title("Digite o código de instalação")
+    for route in ("**/api/install?*", "**/api/system", "**/api/reboot", "**/api/session"):
+        g.unroute(route)
+    g.reload()
+    p.title("Seu media server")
+    p.errors = [e for e in p.errors if "ERR_FAILED" not in e]  # o servidor que não respondia, acima
 
 
 def unfinished(p):

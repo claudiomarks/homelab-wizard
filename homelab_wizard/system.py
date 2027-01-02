@@ -22,6 +22,9 @@ FSTAB = "/etc/fstab"
 DOCKER_ORDER = "/etc/systemd/system/docker.service.d/homelab-wizard.conf"
 MOUNT_ROOT = "/mnt"
 GPU_VENDORS = {"10de": "nvidia", "8086": "intel", "1002": "amd"}
+NVIDIA_LOADED = "/sys/module/nvidia/version"  # só existe com o driver em uso
+NVIDIA_LIBRARIES = "/usr/lib/*/libnvidia-ml.so.1"  # links para o arquivo que tem a versão no nome
+UPTIME = "/proc/uptime"
 
 
 def run(cmd, timeout=30, check=True, **kwargs):
@@ -354,7 +357,24 @@ def render_node(vendor):
 def nvidia_driver_ready():
     if not shutil.which("nvidia-smi"):
         return False
-    return run(["nvidia-smi", "-L"], check=False).returncode == 0
+    try:
+        return run(["nvidia-smi", "-L"], check=False).returncode == 0
+    except WizardError:  # uma placa com defeito pode deixar o comando sem resposta
+        return False
+
+
+def nvidia_outdated():
+    """O driver foi atualizado depois que o servidor ligou? O antigo segue em uso, e nenhum container abre a placa até reiniciar."""
+    try:
+        with open(NVIDIA_LOADED) as f:
+            loaded = f.read().strip()
+        with open(UPTIME) as f:
+            started = time.time() - float(f.read().split()[0])
+        installed = [os.path.realpath(link) for link in glob.glob(NVIDIA_LIBRARIES)]
+        # Se o servidor já reiniciou e as versões continuam diferentes, reiniciar de novo não resolve.
+        return bool(installed) and all(not path.endswith(f".so.{loaded}") and os.stat(path).st_ctime > started for path in installed)
+    except OSError:  # sem driver ou no meio da troca dele
+        return False
 
 
 def nvidia_runtime_ready():
