@@ -130,7 +130,14 @@ class Machine:
         return lambda: until(lambda: (now := self.boot_id()) and now != before, 90)
 
     def plug(self):
-        self.monitor(f"device_add {MEDIA}")
+        """Conecta o disco. Às vezes o sistema da máquina não o vê chegar; como faria uma pessoa, conecta de novo."""
+        for _ in range(3):
+            self.monitor(f"device_add {MEDIA}")
+            if until(lambda: self.sh(f"test -e {DISK}")[0] == 0, 60):
+                return
+            print("       o sistema não viu o disco:", " | ".join(self.sh("sudo dmesg | tail -n 8")[1].splitlines()), flush=True)
+            self.monitor("device_del media")
+        raise SystemExit("FALHOU: a máquina virtual não conecta o disco")
 
 
 def install_sh(vm):
